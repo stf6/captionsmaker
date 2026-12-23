@@ -10,8 +10,10 @@ import {
 } from './state.js';
 import { renderFrame, drawDemoBackground } from './renderer.js';
 import { exportVideo } from './exporter.js';
+import { inspectVideoFile } from './inspector.js';
 import {
   probeVideoClip,
+  releaseProbeVideo,
   loadUrlIntoVideo,
   seekVideoElement,
   getActiveSlotIndex,
@@ -34,7 +36,8 @@ import {
 } from './audio.js';
 
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|ogv|3gp|avi)$/i;
-const MAX_PLAYBACK_STALL_MS = 650;
+const MAX_PLAYBACK_STALL_MS = 550;
+const MAX_SWITCH_BLOCK_MS = 1400;
 
 const els = {
   aspectRatio: document.getElementById('aspectRatio'),
@@ -48,6 +51,13 @@ const els = {
   clipCountBadge: document.getElementById('clipCountBadge'),
   clearAllClipsBtn: document.getElementById('clearAllClipsBtn'),
   clipList: document.getElementById('clipList'),
+
+  diagBox: document.getElementById('diagBox'),
+  diagSummary: document.getElementById('diagSummary'),
+  diagLog: document.getElementById('diagLog'),
+  copyDiagBtn: document.getElementById('copyDiagBtn'),
+  clearDiagBtn: document.getElementById('clearDiagBtn'),
+  removeFlaggedBtn: document.getElementById('removeFlaggedBtn'),
 
   autoTrimEnabled: document.getElementById('autoTrimEnabled'),
   globalTrimNumber: document.getElementById('globalTrimNumber'),
@@ -127,6 +137,7 @@ let playingVideoEl = null;
 let standbyTargetEntryIdx = -1;
 let standbyReadyPromise = null;
 let isSwitchingClip = false;
+let switchStartedPerf = 0;
 let stallAccumMs = 0;
 let previewRenderSeq = 0;
 let isImporting = false;
@@ -134,13 +145,39 @@ let toastTimer = null;
 let exportAbortController = null;
 let isAuditioningMusic = false;
 
-function showToast(msg, durationMs = 4200) {
+const diagnosticEntries = [];
+
+function showToast(msg, durationMs = 4500) {
   els.toast.textContent = msg;
   els.toast.classList.remove('hidden');
   clearTimeout(toastTimer);
   if (durationMs > 0) {
     toastTimer = setTimeout(() => els.toast.classList.add('hidden'), durationMs);
   }
+}
+
+function addDiagnostic(line) {
+  const ts = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  diagnosticEntries.push(`[${ts}] ${line}`);
+  if (diagnosticEntries.length > 80) diagnosticEntries.shift();
+  renderDiagnostics();
+}
+
+function renderDiagnostics() {
+  if (!els.diagBox || !els.diagLog) return;
+  const flaggedCount = state.clips.filter((c) => Boolean(c.decodeWarning)).length;
+  if (diagnosticEntries.length === 0 && flaggedCount === 0) {
+    els.diagBox.classList.add('hidden');
+    return;
+  }
+  els.diagBox.classList.remove('hidden');
+  if (els.diagSummary) {
+    els.diagSummary.textContent = `Diagnostics (${diagnosticEntries.length} note${diagnosticEntries.length === 1 ? '' : 's'}${flaggedCount ? ` • ${flaggedCount} flagged` : ''})`;
+  }
+  if (els.removeFlaggedBtn) {
+    els.removeFlaggedBtn.disabled = flaggedCount === 0;
+  }
+  els.diagLog.textContent = diagnosticEntries.join('\n');
 }
 
 function updateCanvasSize() {
@@ -164,6 +201,7 @@ function stopPlayback() {
   playbackEpoch += 1;
   state.isPlaying = false;
   isSwitchingClip = false;
+  switchStartedPerf = 0;
   stallAccumMs = 0;
   els.playPauseBtn.textContent = 'Play';
   if (rafId) {
@@ -190,20 +228,18 @@ function updateTimelineReadout(timeline) {
   els.timeDisplay.textContent = `${Math.min(state.currentTime, total).toFixed(1)}s / ${total.toFixed(1)}s`;
 }
 
-// Race-free slot loader: strictly checks cancellation token after every await
-// and NEVER calls play()->pause() inside standby pre-cue.
-async function loadSlotSafe(slotIndex, url, targetTime, { waitFrame = true } = {}) {
+async function loadSlotSafe(slotIndex, url, targetTime, { waitFrame = true, timeoutMs = 4500 } = {}) {
   const token = cancelSlotJobs(slotIndex);
   const v = getPreviewSlotVideo(slotIndex);
 
-  await loadUrlIntoVideo(v, url, 10000);
+  await loadUrlIntoVideo(v, url, timeoutMs);
   if (!isSlotTokenCurrent(slotIndex, token)) return null;
 
   await seekVideoElement(v, targetTime, {
     forceWait: false,
     waitFrame,
-    timeoutMs: 2200,
-    postSeekWaitMs: 260,
+    timeoutMs: Math.min(2200, timeoutMs),
+    postSeekWaitMs: 240,
   });
   if (!isSlotTokenCurrent(slotIndex, token)) return null;
 
@@ -234,12 +270,17 @@ async function renderCurrentPreview(shouldSeekVideo = true) {
           slotIdx,
           active.entry.clip.url,
           active.entry.clipStart + active.localTime,
-          { waitFrame: true }
+          { waitFrame: true, timeoutMs: 6000 }
         );
         if (seq !== previewRenderSeq) return;
         activeVideo = loaded || activeVideo;
-      } catch {
+      } catch (err) {
         activeVideo = null;
+        if (seq === previewRenderSeq) {
+          addDiagnostic(
+            `Preview load failed on "${active.entry.clip.name}" [${active.entry.clip.codec || 'Unknown'}]: ${err?.message || 'decode error'}`
+          );
+        }
       }
     }
   }
@@ -280,6 +321,7 @@ function preCueNextEntry(timeline, currentEntryIdx, epoch) {
 
   standbyReadyPromise = loadSlotSafe(standbySlotIdx, nextEntry.clip.url, nextEntry.clipStart, {
     waitFrame: true,
+    timeoutMs: 3200,
   }).catch(() => null);
 }
 
@@ -298,19 +340,24 @@ async function activatePlaybackEntry(timeline, active, epoch) {
   }
 
   isSwitchingClip = true;
+  switchStartedPerf = performance.now();
+
   try {
     const standby = getStandbyPreviewVideo();
     let targetVideo = null;
 
-    // Use standby slot if it was pre-cued for this exact entry
+    // Only swap to standby if it actually finished loading this exact URL with valid video frames!
     if (standbyTargetEntryIdx === entry.entryIndex && standby.dataset.clipUrl === clip.url) {
       if (standbyReadyPromise) {
-        await Promise.race([standbyReadyPromise, new Promise((r) => setTimeout(r, 450))]);
+        await Promise.race([standbyReadyPromise, new Promise((r) => setTimeout(r, 900))]);
       }
       if (!state.isPlaying || epoch !== playbackEpoch) return;
-      // swapPreviewSlots() cancels any remaining standby job on BOTH slots so nothing can pause it!
-      targetVideo = swapPreviewSlots();
-    } else {
+      if (standby.readyState >= 2 && standby.videoWidth > 0 && !standby.error) {
+        targetVideo = swapPreviewSlots();
+      }
+    }
+
+    if (!targetVideo) {
       pauseAllPreviewVideos();
       const activeIdx = getActiveSlotIndex();
       try {
@@ -318,24 +365,32 @@ async function activatePlaybackEntry(timeline, active, epoch) {
           activeIdx,
           clip.url,
           entry.clipStart + active.localTime,
-          { waitFrame: true }
+          { waitFrame: true, timeoutMs: 2600 }
         );
-      } catch {
+      } catch (err) {
         targetVideo = null;
+        if (!clip._loggedPlaybackError) {
+          clip._loggedPlaybackError = true;
+          clip.decodeWarning = clip.decodeWarning || err?.message || 'Playback decode failed';
+          addDiagnostic(
+            `Playback failed on "${clip.name}" [${clip.codec || 'Unknown'}]: ${err?.message || 'decode error'}`
+          );
+          renderClipList();
+        }
       }
       if (!state.isPlaying || epoch !== playbackEpoch) return;
     }
 
     playingVideoEl = targetVideo;
-    if (playingVideoEl && !playingVideoEl.error) {
+    if (playingVideoEl && !playingVideoEl.error && playingVideoEl.readyState >= 2) {
       playingVideoEl.muted = state.audioMode === 'mute';
       const desired = entry.clipStart + active.localTime;
-      if (Math.abs(playingVideoEl.currentTime - desired) > 0.12) {
+      if (Math.abs(playingVideoEl.currentTime - desired) > 0.14) {
         await seekVideoElement(playingVideoEl, desired, {
           forceWait: false,
           waitFrame: false,
-          timeoutMs: 650,
-          postSeekWaitMs: 100,
+          timeoutMs: 600,
+          postSeekWaitMs: 90,
         });
         if (!state.isPlaying || epoch !== playbackEpoch) return;
       }
@@ -346,6 +401,7 @@ async function activatePlaybackEntry(timeline, active, epoch) {
   } finally {
     if (epoch === playbackEpoch) {
       isSwitchingClip = false;
+      switchStartedPerf = 0;
       lastFramePerf = performance.now();
     }
   }
@@ -398,13 +454,17 @@ async function startPlayback() {
       return;
     }
 
+    // Never allow a hung clip switch to lock playback forever
+    if (isSwitchingClip && switchStartedPerf > 0 && now - switchStartedPerf > MAX_SWITCH_BLOCK_MS) {
+      isSwitchingClip = false;
+      switchStartedPerf = 0;
+    }
+
     const videoBroken = Boolean(playingVideoEl && playingVideoEl.error);
     const videoBuffering =
       !videoBroken &&
       (isSwitchingClip || Boolean(playingVideoEl && (playingVideoEl.seeking || playingVideoEl.readyState < 2)));
 
-    // Anti-stall guard: wait at most MAX_PLAYBACK_STALL_MS on any clip cut, then force-advance
-    // so playback can NEVER get stuck forever on a slow or unsupported clip!
     if (videoBuffering && stallAccumMs < MAX_PLAYBACK_STALL_MS) {
       stallAccumMs += dtMs;
     } else {
@@ -427,23 +487,23 @@ async function startPlayback() {
         activatePlaybackEntry(tl, active, epoch);
       }
 
-      if (!isSwitchingClip) {
-        const videoForFrame =
-          active.entry.clip.isDemo || !playingVideoEl || playingVideoEl.error ? null : playingVideoEl;
-        if (!videoForFrame || (!videoForFrame.seeking && videoForFrame.readyState >= 2)) {
-          renderFrame(
-            previewCtx,
-            els.previewCanvas.width,
-            els.previewCanvas.height,
-            active,
-            state.currentTime,
-            videoForFrame
-          );
-        } else if (stallAccumMs >= MAX_PLAYBACK_STALL_MS) {
-          // Even if the video frame stalled, keep rendering overlay + captions so timeline stays alive
-          renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, active, state.currentTime, null);
-        }
+      const videoForFrame =
+        active.entry.clip.isDemo || !playingVideoEl || playingVideoEl.error ? null : playingVideoEl;
+
+      if (!isSwitchingClip && (!videoForFrame || (!videoForFrame.seeking && videoForFrame.readyState >= 2))) {
+        renderFrame(
+          previewCtx,
+          els.previewCanvas.width,
+          els.previewCanvas.height,
+          active,
+          state.currentTime,
+          videoForFrame
+        );
+      } else if (stallAccumMs >= MAX_PLAYBACK_STALL_MS || isSwitchingClip) {
+        // Keep captions & overlay alive during a slow/broken clip instead of freezing the canvas
+        renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, active, state.currentTime, null);
       }
+
       updateTimelineReadout(tl);
     }
 
@@ -516,6 +576,8 @@ function renderClipList() {
   if (els.clearAllClipsBtn) {
     els.clearAllClipsBtn.disabled = state.clips.length === 0;
   }
+
+  renderDiagnostics();
 
   if (!state.clips.length) {
     els.clipList.innerHTML =
@@ -617,11 +679,18 @@ function renderClipList() {
     capTag.textContent = captionPreview;
     tagRow.appendChild(capTag);
 
+    if (clip.codec && clip.codec !== 'Unknown') {
+      const codecTag = document.createElement('span');
+      codecTag.className = 'clip-codec-tag';
+      codecTag.textContent = clip.isHdrLike ? `${clip.codec} HDR` : clip.codec;
+      tagRow.appendChild(codecTag);
+    }
+
     if (clip.decodeWarning) {
       const warnTag = document.createElement('span');
       warnTag.className = 'clip-warn-tag';
       warnTag.title = clip.decodeWarning;
-      warnTag.textContent = '⚠ Blank/Codec';
+      warnTag.textContent = '⚠ Issue';
       warnTag.style.cursor = 'pointer';
       warnTag.addEventListener('click', () => showToast(`${clip.name}: ${clip.decodeWarning}`, 5500));
       tagRow.appendChild(warnTag);
@@ -790,6 +859,25 @@ function clearAllClips() {
   showToast('Cleared all clips.');
 }
 
+function removeFlaggedClips() {
+  stopPlayback();
+  const kept = [];
+  let removedCount = 0;
+  state.clips.forEach((c) => {
+    if (c.decodeWarning) {
+      removedCount += 1;
+      if (!c.isDemo && c.url) URL.revokeObjectURL(c.url);
+    } else {
+      kept.push(c);
+    }
+  });
+  state.clips = kept;
+  state.currentTime = 0;
+  renderClipList();
+  renderCurrentPreview(true);
+  showToast(`Removed ${removedCount} flagged clip${removedCount === 1 ? '' : 's'}.`);
+}
+
 // ---------- Single-Decoder Sequential File Ingestion (Scales to 60+ Clips) ----------
 async function addVideoFiles(fileList) {
   if (isImporting) {
@@ -811,17 +899,23 @@ async function addVideoFiles(fileList) {
 
   let addedCount = 0;
   let warningCount = 0;
-  const failures = [];
+  let failedCount = 0;
 
   try {
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       showToast(`Importing clip ${i + 1} / ${files.length}…`, 0);
+      const info = await inspectVideoFile(file);
       const url = URL.createObjectURL(file);
 
       try {
         const meta = await probeVideoClip(url);
-        if (meta.decodeWarning) warningCount += 1;
+        if (meta.decodeWarning) {
+          warningCount += 1;
+          addDiagnostic(
+            `Imported "${file.name}" [${info.codec}${info.isHdrLike ? ' HDR' : ''}, ${info.sizeMB}MB, ${meta.width}×${meta.height}] with warning: ${meta.decodeWarning}`
+          );
+        }
 
         state.clips.push({
           id: `clip_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
@@ -829,6 +923,9 @@ async function addVideoFiles(fileList) {
           isDemo: false,
           file,
           url,
+          codec: info.codec,
+          isHdrLike: info.isHdrLike,
+          sizeMB: info.sizeMB,
           duration: meta.duration,
           width: meta.width,
           height: meta.height,
@@ -841,20 +938,23 @@ async function addVideoFiles(fileList) {
         renderClipList();
       } catch (err) {
         URL.revokeObjectURL(url);
-        failures.push(`${file.name}: ${err?.message || 'unsupported'}`);
+        failedCount += 1;
+        const codecNote = `${info.codec}${info.isHdrLike ? ' HDR' : ''}, ${info.sizeMB}MB, canPlay=${info.browserSupport}`;
+        addDiagnostic(`FAILED import "${file.name}" [${codecNote}]: ${err?.message || 'unsupported'}`);
       }
     }
   } finally {
+    // Release the single probe decoder ONCE after the whole batch finishes
+    releaseProbeVideo();
     isImporting = false;
   }
 
   renderClipList();
   await renderCurrentPreview(true);
 
-  if (failures.length > 0 || warningCount > 0) {
-    const firstErr = failures.length > 0 ? ` (${failures[0]})` : '';
+  if (failedCount > 0 || warningCount > 0) {
     showToast(
-      `Imported ${addedCount}/${files.length} clips • ${failures.length} failed, ${warningCount} flagged${firstErr}`,
+      `Imported ${addedCount}/${files.length} clips (${failedCount} failed, ${warningCount} flagged — see Diagnostics below).`,
       6500
     );
   } else {
@@ -899,6 +999,7 @@ function loadDemoClips() {
       name: p.name,
       isDemo: true,
       demoStyle: p.demoStyle,
+      codec: 'Demo',
       duration: 4.0,
       trimStart: 0.5,
       trimDuration: state.globalTrimDuration,
@@ -923,6 +1024,30 @@ function bindEvents() {
 
   if (els.clearAllClipsBtn) {
     els.clearAllClipsBtn.addEventListener('click', clearAllClips);
+  }
+
+  if (els.copyDiagBtn) {
+    els.copyDiagBtn.addEventListener('click', async () => {
+      const header = `UA: ${navigator.userAgent}\nClips: ${state.clips.length}\n`;
+      const text = header + diagnosticEntries.join('\n');
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('Copied diagnostics report to clipboard!');
+      } catch {
+        showToast('Select & copy the diagnostics text manually.');
+      }
+    });
+  }
+
+  if (els.clearDiagBtn) {
+    els.clearDiagBtn.addEventListener('click', () => {
+      diagnosticEntries.length = 0;
+      renderDiagnostics();
+    });
+  }
+
+  if (els.removeFlaggedBtn) {
+    els.removeFlaggedBtn.addEventListener('click', removeFlaggedClips);
   }
 
   els.dropZone.addEventListener('dragover', (e) => {
@@ -1118,7 +1243,6 @@ function bindEvents() {
     renderCurrentPreview(false);
   });
 
-  // Hypno Overlay controls
   els.overlayType.addEventListener('change', () => {
     state.overlay.type = els.overlayType.value;
     renderCurrentPreview(false);
@@ -1157,7 +1281,6 @@ function bindEvents() {
     renderCurrentPreview(false);
   });
 
-  // Meditative Ambient Music controls
   els.musicPreset.addEventListener('change', () => {
     state.music.preset = els.musicPreset.value;
     if (state.music.preset === 'custom' && !hasCustomAudioBuffer()) {
@@ -1233,6 +1356,7 @@ function bindEvents() {
     try {
       const result = await exportVideo({
         signal: exportAbortController.signal,
+        onDiagnostic: (msg) => addDiagnostic(msg),
         onProgress: (ratio, message) => {
           const pct = Math.round(Math.min(1, Math.max(0, ratio)) * 100);
           els.exportProgressBar.style.width = `${pct}%`;
@@ -1245,6 +1369,7 @@ function bindEvents() {
       if (err.message === 'Export cancelled') {
         showToast('Export cancelled.');
       } else {
+        addDiagnostic(`Export aborted: ${err?.message || 'unknown error'}`);
         showToast(err.message || 'Export failed.', 6000);
       }
     } finally {
