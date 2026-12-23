@@ -33,8 +33,8 @@ export function drawDemoBackground(ctx, demoStyle, sourceTime, width, height) {
 }
 
 export function drawVideoCover(ctx, videoEl, width, height) {
-  const vw = videoEl.videoWidth;
-  const vh = videoEl.videoHeight;
+  const vw = videoEl?.videoWidth;
+  const vh = videoEl?.videoHeight;
   if (!vw || !vh || videoEl.readyState < 2) {
     ctx.fillStyle = '#0e0e14';
     ctx.fillRect(0, 0, width, height);
@@ -179,7 +179,7 @@ export function drawCaptionWords(ctx, words, width, height, localTime = 0) {
   ctx.restore();
 }
 
-export function renderFrame(ctx, width, height, activeItem, fallbackTime = 0) {
+export function renderFrame(ctx, width, height, activeItem, fallbackTime = 0, activeVideoEl = null) {
   ctx.clearRect(0, 0, width, height);
 
   if (!activeItem) {
@@ -217,8 +217,11 @@ export function renderFrame(ctx, width, height, activeItem, fallbackTime = 0) {
 
   if (entry.clip.isDemo) {
     drawDemoBackground(ctx, entry.clip.demoStyle, sourceTime, width, height);
-  } else if (entry.clip.videoEl) {
-    drawVideoCover(ctx, entry.clip.videoEl, width, height);
+  } else if (activeVideoEl) {
+    drawVideoCover(ctx, activeVideoEl, width, height);
+  } else {
+    ctx.fillStyle = '#0e0e14';
+    ctx.fillRect(0, 0, width, height);
   }
 
   if (state.style.dimBg) {
@@ -226,8 +229,6 @@ export function renderFrame(ctx, width, height, activeItem, fallbackTime = 0) {
     ctx.fillRect(0, 0, width, height);
   }
 
-  // Continuous hypnotic overlay sits behind captions so text remains sharp
   drawHypnoOverlay(ctx, width, height, globalTime ?? sourceTime, state.overlay);
-
   drawCaptionWords(ctx, entry.words, width, height, localTime);
 }
