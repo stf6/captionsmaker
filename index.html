@@ -58,7 +58,10 @@
     <section class="panel clips-panel">
       <div class="panel-header">
         <h2>1. Video Clips</h2>
-        <span id="clipCountBadge" class="badge">0 clips</span>
+        <div class="badge-group">
+          <span id="clipCountBadge" class="badge">0 clips</span>
+          <button type="button" id="clearAllClipsBtn" class="btn btn-xs btn-ghost" disabled>Clear</button>
+        </div>
       </div>
 
       <div id="dropZone" class="drop-zone">
@@ -66,7 +69,7 @@
         <div class="drop-zone-inner">
           <div class="drop-icon">+</div>
           <p><strong>Drop video clips here</strong> or <button type="button" id="browseBtn" class="link-btn">browse files</button></p>
-          <span class="hint">MP4, MOV, WebM — processed locally on your device</span>
+          <span class="hint">MP4, MOV, WebM — supports 60+ clips locally</span>
         </div>
       </div>
 
@@ -93,7 +96,7 @@
 
       <div id="clipList" class="clip-list">
         <div class="empty-state">
-          Upload clips above or click <strong>Try Demo Clips</strong> to test the trim window slider and word-by-word captions.
+          Upload clips above (supports 60+ clips) or click <strong>Try Demo Clips</strong> to test the trim window slider and word-by-word captions.
         </div>
       </div>
     </section>
