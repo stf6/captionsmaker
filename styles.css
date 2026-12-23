@@ -286,6 +286,17 @@ input[type='range'] {
   gap: 10px;
 }
 
+/* Bulk Duplicate / Trim-Spread Bar */
+.clip-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.clip-batch-bar.hidden {
+  display: none;
+}
+
 .card-row {
   display: flex;
   align-items: center;
@@ -496,6 +507,7 @@ input[type='range'] {
 .clip-actions {
   display: flex;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .icon-btn {
@@ -511,9 +523,38 @@ input[type='range'] {
   place-items: center;
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   color: var(--text);
   border-color: #555570;
+}
+
+.icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.icon-btn.accent-btn {
+  color: var(--pink);
+  border-color: rgba(244, 122, 212, 0.38);
+}
+
+.icon-btn.accent-btn:hover {
+  background: rgba(244, 122, 212, 0.15);
+  border-color: var(--pink);
+}
+
+.icon-btn.wide-icon-btn {
+  width: auto;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--pink);
+  border-color: rgba(244, 122, 212, 0.38);
+}
+
+.icon-btn.wide-icon-btn:hover {
+  background: rgba(244, 122, 212, 0.15);
+  border-color: var(--pink);
 }
 
 .icon-btn.danger:hover {
