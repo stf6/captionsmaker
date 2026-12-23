@@ -7,14 +7,14 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=DM+Serif+Display:ital@0;1&family=Inter:wght@400;500;600;700&family=Libre+Baskerville:ital,wght@0,400;0,700;1,400&family=Playfair+Display:ital,wght@0,500;0,700;1,500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=8" />
+  <link rel="stylesheet" href="styles.css?v=9" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-logo">CM</span>
       <div>
-        <h1>CaptionsMaker <span class="badge">v8</span></h1>
+        <h1>CaptionsMaker <span class="badge">v9</span></h1>
         <p class="subtitle">100% browser-based multi-clip caption editor</p>
       </div>
     </div>
@@ -104,6 +104,22 @@
             <span>Safe local clip cache (prevents Android blank clips)</span>
           </label>
         </div>
+      </div>
+
+      <!-- Bulk Duplicate & Trim-Variety Toolbar -->
+      <div id="clipBatchBar" class="clip-batch-bar hidden">
+        <button type="button" id="dupAllClipsBtn" class="btn btn-xs btn-secondary" title="Duplicate every current clip with staggered trim windows (no re-import)">
+          Duplicate All (×2)
+        </button>
+        <button type="button" id="fillCaptionsBtn" class="btn btn-xs btn-secondary" title="Auto-duplicate clips into individual editable cards matching your caption count">
+          Fill to Captions
+        </button>
+        <button type="button" id="spreadTrimsBtn" class="btn btn-xs btn-ghost" title="Evenly space trim windows across each video for all its duplicates">
+          Spread Trims
+        </button>
+        <button type="button" id="shuffleClipsBtn" class="btn btn-xs btn-ghost" title="Shuffle clip order while avoiding back-to-back repeats">
+          Shuffle
+        </button>
       </div>
 
       <details id="diagBox" class="diag-box hidden" open>
@@ -483,6 +499,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script type="module" src="js/app.js?v=8"></script>
+  <script type="module" src="js/app.js?v=9"></script>
 </body>
 </html>
