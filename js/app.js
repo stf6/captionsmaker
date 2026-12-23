@@ -7,18 +7,18 @@ import {
   getEffectiveTrim,
   buildTimeline,
   findTimelineEntryAt,
-} from './state.js?v=8';
-import { renderFrame, drawDemoBackground, drawVideoCover } from './renderer.js?v=8';
-import { exportVideo } from './exporter.js?v=8';
-import { inspectVideoFile } from './inspector.js?v=8';
-import { ensureFocusEmojiLoaded, extractPrimaryEmoji } from './focusPoint.js?v=8';
+} from './state.js?v=9';
+import { renderFrame, drawDemoBackground, drawVideoCover } from './renderer.js?v=9';
+import { exportVideo } from './exporter.js?v=9';
+import { inspectVideoFile } from './inspector.js?v=9';
+import { ensureFocusEmojiLoaded, extractPrimaryEmoji } from './focusPoint.js?v=9';
 import {
   isOpfsSupported,
   clearOpfsCache,
   removeOpfsFile,
   stageFileToOpfs,
   looksLikeAndroidPhotoPickerFile,
-} from './storage.js?v=8';
+} from './storage.js?v=9';
 import {
   probeVideoClip,
   releaseProbeVideo,
@@ -36,14 +36,14 @@ import {
   pauseAllPreviewVideos,
   releaseAllPreviewVideos,
   sleep,
-} from './videoPool.js?v=8';
+} from './videoPool.js?v=9';
 import {
   loadCustomAudioFile,
   hasCustomAudioBuffer,
   startLiveAmbient,
   stopLiveAmbient,
   updateLiveAmbientVolume,
-} from './audio.js?v=8';
+} from './audio.js?v=9';
 
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|ogv|3gp|avi)$/i;
 const MAX_PLAYBACK_STALL_MS = 550;
@@ -63,6 +63,11 @@ const els = {
   opfsCacheToggle: document.getElementById('opfsCacheToggle'),
   clipCountBadge: document.getElementById('clipCountBadge'),
   clearAllClipsBtn: document.getElementById('clearAllClipsBtn'),
+  clipBatchBar: document.getElementById('clipBatchBar'),
+  dupAllClipsBtn: document.getElementById('dupAllClipsBtn'),
+  fillCaptionsBtn: document.getElementById('fillCaptionsBtn'),
+  spreadTrimsBtn: document.getElementById('spreadTrimsBtn'),
+  shuffleClipsBtn: document.getElementById('shuffleClipsBtn'),
   clipList: document.getElementById('clipList'),
 
   diagBox: document.getElementById('diagBox'),
@@ -118,7 +123,6 @@ const els = {
   popAnimToggle: document.getElementById('popAnimToggle'),
   dimBgToggle: document.getElementById('dimBgToggle'),
 
-  // Center Focus Point controls
   focusEnabled: document.getElementById('focusEnabled'),
   focusMode: document.getElementById('focusMode'),
   focusEmojiInput: document.getElementById('focusEmojiInput'),
@@ -157,7 +161,6 @@ const els = {
 
 const previewCtx = els.previewCanvas.getContext('2d');
 
-// Offscreen last-valid-video-frame buffer so clip switches NEVER flash solid black
 const lastVideoCanvas = document.createElement('canvas');
 const lastVideoCtx = lastVideoCanvas.getContext('2d');
 let hasLastVideoFrame = false;
@@ -375,8 +378,6 @@ function highlightActiveClipCard(clipId) {
   });
 }
 
-// Staggered standby pre-cue: waits 130ms after clip starts playing so decoder bandwidth
-// stays 100% dedicated to the newly cut clip's opening frames (prevents post-cut stutter).
 function schedulePreCueNextEntry(timeline, currentEntryIdx, epoch) {
   clearTimeout(preCueTimer);
   standbyTargetEntryIdx = -1;
@@ -424,7 +425,6 @@ function schedulePreCueNextEntry(timeline, currentEntryIdx, epoch) {
   }, delayMs);
 }
 
-// Synchronous zero-latency swap when standby is ALREADY loaded & seeked!
 function trySyncSwapToEntry(timeline, active, epoch) {
   const entry = active.entry;
   const clip = entry.clip;
@@ -618,7 +618,6 @@ async function startPlayback() {
     const active = findTimelineEntryAt(tl, state.currentTime);
     if (active) {
       if (active.entry.entryIndex !== playingEntryIndex && !isSwitchingClip) {
-        // Try instant synchronous swap first (0ms cut!), otherwise async load with last-frame hold
         if (!trySyncSwapToEntry(tl, active, epoch)) {
           activatePlaybackEntry(tl, active, epoch);
         }
@@ -632,8 +631,6 @@ async function startPlayback() {
         !playingVideoEl.seeking &&
         playingVideoEl.readyState >= 2;
 
-      // Always render smoothly: if a clip is mid-switch, hold last valid video frame underneath
-      // live overlay + focus point + captions so there is NEVER a black-frame flash!
       drawPreviewWithHold(active, state.currentTime, activeVidValid ? playingVideoEl : null);
       updateTimelineReadout(tl);
     }
@@ -642,6 +639,238 @@ async function startPlayback() {
   };
 
   rafId = requestAnimationFrame(step);
+}
+
+// ---------- Smart Clip Duplication & Trim-Spread Helpers ----------
+function getClipSourceKey(clip) {
+  if (clip.sourceKey) return clip.sourceKey;
+  if (clip.isDemo) return `demo:${clip.baseName || clip.name}`;
+  return clip.url || clip.id;
+}
+
+function getClipBaseName(clip) {
+  return clip.baseName || clip.name.replace(/\s+#\d+$/, '').replace(/\s+\(copy\)$/i, '');
+}
+
+function computeSmartNextTrimStart(origClip, existingClips) {
+  const { trimStart, trimDuration, maxStart } = getEffectiveTrim(origClip);
+  if (maxStart <= 0.05) return 0;
+
+  const srcKey = getClipSourceKey(origClip);
+  const usedStarts = existingClips
+    .filter((c) => getClipSourceKey(c) === srcKey)
+    .map((c) => c.trimStart || 0);
+
+  // First try stepping forward by 1 window length from the original clip
+  const stepCandidate = Number((trimStart + trimDuration).toFixed(2));
+  const overlaps = (pos) => usedStarts.some((u) => Math.abs(u - pos) < trimDuration * 0.72);
+
+  if (stepCandidate <= maxStart && !overlaps(stepCandidate)) {
+    return stepCandidate;
+  }
+
+  // Otherwise scan evenly across [0, maxStart] for the first non-overlapping window
+  const step = Math.max(0.2, trimDuration);
+  for (let pos = 0; pos <= maxStart + 0.001; pos += step) {
+    const rounded = Number(Math.min(pos, maxStart).toFixed(2));
+    if (!overlaps(rounded)) return rounded;
+  }
+
+  // If the entire clip is already densely covered, pick the midpoint of the largest gap
+  const sorted = [...usedStarts].sort((a, b) => a - b);
+  let bestPos = Number(((trimStart + trimDuration) % Math.max(0.1, maxStart)).toFixed(2));
+  let bestGap = -1;
+
+  if (sorted.length > 0) {
+    if (sorted[0] > bestGap) {
+      bestGap = sorted[0];
+      bestPos = 0;
+    }
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const gap = sorted[i + 1] - sorted[i];
+      if (gap > bestGap) {
+        bestGap = gap;
+        bestPos = Number(((sorted[i] + sorted[i + 1]) / 2).toFixed(2));
+      }
+    }
+    if (maxStart - sorted[sorted.length - 1] > bestGap) {
+      bestPos = Number(maxStart.toFixed(2));
+    }
+  }
+
+  return Math.min(Math.max(0, bestPos), Number(maxStart.toFixed(2)));
+}
+
+function createClipCopy(orig, trimStartOverride, copyNum) {
+  const baseName = getClipBaseName(orig);
+  const srcKey = getClipSourceKey(orig);
+  // Share the exact same Blob URL & OPFS cacheKey (zero extra RAM/disk, instant duplicate!)
+  return {
+    ...orig,
+    id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    sourceKey: srcKey,
+    baseName,
+    name: `${baseName} #${copyNum}`,
+    trimStart: trimStartOverride,
+    _loggedPlaybackError: false,
+  };
+}
+
+function getNextCopyNumber(origClip, clipsArr) {
+  const srcKey = getClipSourceKey(origClip);
+  const count = clipsArr.filter((c) => getClipSourceKey(c) === srcKey).length;
+  return count + 1;
+}
+
+function duplicateClip(index, count = 1) {
+  const orig = state.clips[index];
+  if (!orig) return;
+  stopPlayback();
+
+  let anchor = orig;
+  const inserted = [];
+  const tempPool = [...state.clips];
+
+  for (let k = 0; k < count; k++) {
+    const nextStart = computeSmartNextTrimStart(anchor, tempPool);
+    const copyNum = getNextCopyNumber(orig, tempPool);
+    const copy = createClipCopy(orig, nextStart, copyNum);
+    inserted.push(copy);
+    tempPool.push(copy);
+    anchor = copy;
+  }
+
+  state.clips.splice(index + 1, 0, ...inserted);
+  renderClipList();
+
+  // Jump preview to the first newly created copy so user immediately sees its new trim window
+  const tl = buildTimeline();
+  const targetEntry = tl.entries.find((e) => e.clipIndex === index + 1);
+  if (targetEntry) {
+    state.currentTime = targetEntry.startTime;
+  }
+  renderCurrentPreview(true);
+
+  if (count === 1) {
+    showToast(`Duplicated "${getClipBaseName(orig)}" → starts at ${inserted[0].trimStart.toFixed(1)}s`);
+  } else {
+    showToast(`Added ${count} copies of "${getClipBaseName(orig)}" with staggered trim windows!`);
+  }
+}
+
+function duplicateAllClips() {
+  if (!state.clips.length) return;
+  stopPlayback();
+
+  const snapshot = [...state.clips];
+  const tempPool = [...state.clips];
+  const added = [];
+
+  snapshot.forEach((orig) => {
+    const nextStart = computeSmartNextTrimStart(orig, tempPool);
+    const copyNum = getNextCopyNumber(orig, tempPool);
+    const copy = createClipCopy(orig, nextStart, copyNum);
+    added.push(copy);
+    tempPool.push(copy);
+  });
+
+  state.clips.push(...added);
+  renderClipList();
+  renderCurrentPreview(false);
+  showToast(`Duplicated all ${snapshot.length} clips → ${state.clips.length} total (with shifted trim windows)!`);
+}
+
+function fillClipsToMatchCaptions() {
+  if (!state.clips.length) return;
+  const { segments } = parseCaptionSegments();
+  if (segments.length <= state.clips.length) {
+    showToast(`You already have ${state.clips.length} clips for ${segments.length} caption segments.`);
+    return;
+  }
+
+  stopPlayback();
+  const baseClips = [...state.clips];
+  const needed = segments.length - state.clips.length;
+  const tempPool = [...state.clips];
+  const added = [];
+
+  for (let i = 0; i < needed; i++) {
+    const orig = baseClips[i % baseClips.length];
+    const nextStart = computeSmartNextTrimStart(orig, tempPool);
+    const copyNum = getNextCopyNumber(orig, tempPool);
+    const copy = createClipCopy(orig, nextStart, copyNum);
+    added.push(copy);
+    tempPool.push(copy);
+  }
+
+  state.clips.push(...added);
+  renderClipList();
+  renderCurrentPreview(false);
+  showToast(`Expanded to ${state.clips.length} individually trimmable clips to match your ${segments.length} caption segments!`);
+}
+
+function spreadDuplicateTrims() {
+  if (!state.clips.length) return;
+  stopPlayback();
+
+  // Group clips by source video and evenly spread trimStart across each video's full length
+  const groups = new Map();
+  state.clips.forEach((clip) => {
+    const key = getClipSourceKey(clip);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(clip);
+  });
+
+  let updated = 0;
+  groups.forEach((group) => {
+    if (group.length === 1) {
+      const c = group[0];
+      const { maxStart } = getEffectiveTrim(c);
+      if (maxStart > 0.2) {
+        c.trimStart = Number((Math.random() * maxStart).toFixed(2));
+        updated += 1;
+      }
+      return;
+    }
+
+    group.forEach((c, idx) => {
+      const { maxStart } = getEffectiveTrim(c);
+      const frac = group.length > 1 ? idx / (group.length - 1) : 0;
+      c.trimStart = Number((frac * maxStart).toFixed(2));
+      updated += 1;
+    });
+  });
+
+  renderClipList();
+  renderCurrentPreview(true);
+  showToast(`Spread trim windows evenly across all ${updated} clips!`);
+}
+
+function shuffleClipsNoAdjacent() {
+  if (state.clips.length < 2) return;
+  stopPlayback();
+
+  // Fisher-Yates shuffle first
+  const pool = [...state.clips];
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+
+  // Greedily pick next clip with a different sourceKey than previous whenever possible
+  const result = [];
+  while (pool.length > 0) {
+    const prevKey = result.length > 0 ? getClipSourceKey(result[result.length - 1]) : null;
+    const diffIdx = prevKey ? pool.findIndex((c) => getClipSourceKey(c) !== prevKey) : 0;
+    const pickIdx = diffIdx >= 0 ? diffIdx : 0;
+    result.push(pool.splice(pickIdx, 1)[0]);
+  }
+
+  state.clips = result;
+  state.currentTime = 0;
+  renderClipList();
+  renderCurrentPreview(true);
+  showToast('Shuffled clip order (avoiding back-to-back repeats)!');
 }
 
 // ---------- Caption Word Chips ----------
@@ -706,6 +935,15 @@ function renderClipList() {
   els.clipCountBadge.textContent = `${state.clips.length} clip${state.clips.length === 1 ? '' : 's'}`;
   if (els.clearAllClipsBtn) {
     els.clearAllClipsBtn.disabled = state.clips.length === 0;
+  }
+
+  if (els.clipBatchBar) {
+    els.clipBatchBar.classList.toggle('hidden', state.clips.length === 0);
+  }
+  if (els.fillCaptionsBtn) {
+    const canFill = state.clips.length > 0 && segments.length > state.clips.length;
+    els.fillCaptionsBtn.disabled = !canFill;
+    els.fillCaptionsBtn.textContent = canFill ? `Fill to ${segments.length} Captions` : 'Matches Captions';
   }
 
   renderDiagnostics();
@@ -788,10 +1026,16 @@ function renderClipList() {
     downBtn.onclick = () => moveClip(idx, 1);
 
     const dupBtn = document.createElement('button');
-    dupBtn.className = 'icon-btn';
-    dupBtn.title = 'Duplicate clip';
+    dupBtn.className = 'icon-btn accent-btn';
+    dupBtn.title = 'Duplicate clip (auto-shifts to next part of video)';
     dupBtn.textContent = '⧉';
-    dupBtn.onclick = () => duplicateClip(idx);
+    dupBtn.onclick = () => duplicateClip(idx, 1);
+
+    const dup5Btn = document.createElement('button');
+    dup5Btn.className = 'icon-btn wide-icon-btn';
+    dup5Btn.title = 'Add 5 staggered copies of this clip (no re-import)';
+    dup5Btn.textContent = '+5';
+    dup5Btn.onclick = () => duplicateClip(idx, 5);
 
     const delBtn = document.createElement('button');
     delBtn.className = 'icon-btn danger';
@@ -799,7 +1043,7 @@ function renderClipList() {
     delBtn.textContent = '✕';
     delBtn.onclick = () => removeClip(idx);
 
-    actions.append(upBtn, downBtn, dupBtn, delBtn);
+    actions.append(upBtn, downBtn, dupBtn, dup5Btn, delBtn);
     titleRow.append(nameEl, actions);
 
     const tagRow = document.createElement('div');
@@ -939,37 +1183,22 @@ function moveClip(index, dir) {
   renderCurrentPreview(true);
 }
 
-function duplicateClip(index) {
-  const orig = state.clips[index];
-  if (!orig) return;
-  stopPlayback();
-
-  const clonedUrl = !orig.isDemo && orig.file ? URL.createObjectURL(orig.file) : orig.url;
-  state.clips.splice(index + 1, 0, {
-    ...orig,
-    id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    name: `${orig.name} (copy)`,
-    url: clonedUrl,
-    cacheKey: null,
-  });
-
-  renderClipList();
-  renderCurrentPreview(true);
+function releaseClipResourcesIfUnused(clip) {
+  if (!clip || clip.isDemo) return;
+  if (clip.url) {
+    const stillUsedUrl = state.clips.some((c) => c.url === clip.url);
+    if (!stillUsedUrl) URL.revokeObjectURL(clip.url);
+  }
+  if (clip.cacheKey) {
+    const stillUsedCache = state.clips.some((c) => c.cacheKey === clip.cacheKey);
+    if (!stillUsedCache) removeOpfsFile(clip.cacheKey);
+  }
 }
 
 function removeClip(index) {
   stopPlayback();
   const [removed] = state.clips.splice(index, 1);
-  if (removed && !removed.isDemo) {
-    if (removed.url) {
-      const stillUsed = state.clips.some((c) => c.url === removed.url);
-      if (!stillUsed) URL.revokeObjectURL(removed.url);
-    }
-    if (removed.cacheKey) {
-      const stillRef = state.clips.some((c) => c.cacheKey === removed.cacheKey);
-      if (!stillRef) removeOpfsFile(removed.cacheKey);
-    }
-  }
+  releaseClipResourcesIfUnused(removed);
   if (!state.clips.length) {
     releaseAllPreviewVideos();
     hasLastVideoFrame = false;
@@ -1000,25 +1229,22 @@ function clearAllClips() {
 
 function removeFlaggedClips() {
   stopPlayback();
+  const removedList = [];
   const kept = [];
-  let removedCount = 0;
   state.clips.forEach((c) => {
-    if (c.decodeWarning) {
-      removedCount += 1;
-      if (!c.isDemo && c.url) URL.revokeObjectURL(c.url);
-      if (!c.isDemo && c.cacheKey) removeOpfsFile(c.cacheKey);
-    } else {
-      kept.push(c);
-    }
+    if (c.decodeWarning) removedList.push(c);
+    else kept.push(c);
   });
   state.clips = kept;
+  // Safe ref-counted release so surviving duplicates of a shared clip keep working
+  removedList.forEach((c) => releaseClipResourcesIfUnused(c));
   state.currentTime = 0;
   renderClipList();
   renderCurrentPreview(true);
-  showToast(`Removed ${removedCount} flagged clip${removedCount === 1 ? '' : 's'}.`);
+  showToast(`Removed ${removedList.length} flagged clip${removedList.length === 1 ? '' : 's'}.`);
 }
 
-// ---------- Two-Pass Import Engine (Fixes Android Photo Picker ERR_UPLOAD_FILE_CHANGED) ----------
+// ---------- Two-Pass Import Engine ----------
 async function addVideoFiles(fileList) {
   if (isImporting) {
     showToast('Already importing clips — please wait a moment.');
@@ -1107,6 +1333,8 @@ async function addVideoFiles(fileList) {
 
         state.clips.push({
           id: item.id,
+          sourceKey: url,
+          baseName: item.displayName,
           name: item.displayName,
           isDemo: false,
           file: item.file,
@@ -1192,6 +1420,8 @@ function loadDemoClips() {
   presets.forEach((p) => {
     state.clips.push({
       id: `demo_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      sourceKey: `demo:${p.name}`,
+      baseName: p.name,
       name: p.name,
       isDemo: true,
       demoStyle: p.demoStyle,
@@ -1207,7 +1437,7 @@ function loadDemoClips() {
   state.currentTime = 0;
   renderClipList();
   renderCurrentPreview(false);
-  showToast('Loaded 4 animated demo clips! Try the Center Focus Point or Hypno Overlays.');
+  showToast('Loaded 4 animated demo clips! Try Duplicate All or Fill to Captions.');
 }
 
 function syncFocusUiVisibility() {
@@ -1234,9 +1464,22 @@ function bindEvents() {
     els.clearAllClipsBtn.addEventListener('click', clearAllClips);
   }
 
+  if (els.dupAllClipsBtn) {
+    els.dupAllClipsBtn.addEventListener('click', duplicateAllClips);
+  }
+  if (els.fillCaptionsBtn) {
+    els.fillCaptionsBtn.addEventListener('click', fillClipsToMatchCaptions);
+  }
+  if (els.spreadTrimsBtn) {
+    els.spreadTrimsBtn.addEventListener('click', spreadDuplicateTrims);
+  }
+  if (els.shuffleClipsBtn) {
+    els.shuffleClipsBtn.addEventListener('click', shuffleClipsNoAdjacent);
+  }
+
   if (els.copyDiagBtn) {
     els.copyDiagBtn.addEventListener('click', async () => {
-      const header = `Build: v8 (OPFS=${isOpfsSupported()})\nUA: ${navigator.userAgent}\nClips: ${state.clips.length}\n`;
+      const header = `Build: v9 (OPFS=${isOpfsSupported()})\nUA: ${navigator.userAgent}\nClips: ${state.clips.length}\n`;
       const text = header + diagnosticEntries.join('\n');
       try {
         await navigator.clipboard.writeText(text);
@@ -1451,7 +1694,6 @@ function bindEvents() {
     renderCurrentPreview(false);
   });
 
-  // ---------- Center Focus Point Controls ----------
   if (els.focusEnabled) {
     els.focusEnabled.addEventListener('change', async () => {
       state.focus.enabled = els.focusEnabled.checked;
@@ -1496,7 +1738,6 @@ function bindEvents() {
   if (els.emojiQuickBar) {
     els.emojiQuickBar.querySelectorAll('.emoji-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
-        // Automatically enable focus point & emoji mode if user taps an emoji pill
         if (els.focusEnabled && !state.focus.enabled) {
           state.focus.enabled = true;
           els.focusEnabled.checked = true;
@@ -1548,7 +1789,6 @@ function bindEvents() {
     });
   }
 
-  // ---------- Hypno Overlay Controls ----------
   els.overlayType.addEventListener('change', () => {
     state.overlay.type = els.overlayType.value;
     renderCurrentPreview(false);
@@ -1587,7 +1827,6 @@ function bindEvents() {
     renderCurrentPreview(false);
   });
 
-  // ---------- Meditative Ambient Music Controls ----------
   els.musicPreset.addEventListener('change', () => {
     state.music.preset = els.musicPreset.value;
     if (state.music.preset === 'custom' && !hasCustomAudioBuffer()) {
@@ -1700,7 +1939,6 @@ async function init() {
   renderWordChips();
   renderClipList();
 
-  // Preload default iOS emoji in background so toggling Center Focus Point is instant
   ensureFocusEmojiLoaded(state.focus.emoji).catch(() => null);
 
   if (document.fonts && document.fonts.ready) {
