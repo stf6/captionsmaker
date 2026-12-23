@@ -1,6 +1,16 @@
 export const DEFAULT_PRIMARY = '#FFFFFF';
 export const DEFAULT_ACCENT = '#F47AD4';
 
+export const ASPECT_RATIOS = {
+  '9:16': [9, 16],
+  '4:5': [4, 5],
+  '3:4': [3, 4],
+  '1:1': [1, 1],
+  '4:3': [4, 3],
+  '16:9': [16, 9],
+  '21:9': [21, 9],
+};
+
 export const state = {
   clips: [],
   globalTrimEnabled: true,
@@ -10,17 +20,17 @@ export const state = {
   captionText: 'Stop scrolling if you want clean aesthetic captions for your videos',
   splitMode: '1',
   textCase: 'as-is',
-  // Map of wordIndex -> hex color string
   wordColors: {
-    3: DEFAULT_ACCENT, // "you"
-    6: DEFAULT_ACCENT, // "aesthetic"
-    9: DEFAULT_ACCENT, // "your"
+    3: DEFAULT_ACCENT,
+    6: DEFAULT_ACCENT,
+    9: DEFAULT_ACCENT,
   },
 
-  paintMode: 'toggle', // 'toggle' | 'brush'
+  paintMode: 'toggle',
   brushColor: DEFAULT_ACCENT,
 
   aspectRatio: '9:16',
+  previewQuality: 480, // Low-res editing default for fast, responsive playback
   exportFps: 30,
   exportQuality: 1080,
   audioMode: 'mute',
@@ -36,32 +46,53 @@ export const state = {
     dimBg: false,
   },
 
+  overlay: {
+    type: 'none', // 'none' | 'spiral' | 'rings' | 'vortex' | 'mandala' | 'aura'
+    opacity: 32,
+    speed: 1.0,
+    density: 6,
+    color: DEFAULT_ACCENT,
+    blendMode: 'screen',
+    reverse: false,
+  },
+
+  music: {
+    preset: 'none', // 'none' | 'pad432' | 'theta' | 'bowls' | 'rain' | 'custom'
+    volume: 45,
+    fadeEdges: true,
+    customName: '',
+    customOffset: 0,
+  },
+
   currentTime: 0,
   isPlaying: false,
   selectedClipId: null,
 };
 
-export function getCanvasDimensions(aspectRatio = state.aspectRatio, quality = state.exportQuality) {
-  const q = Number(quality) || 1080;
-  let w = 1080;
-  let h = 1920;
+function makeEven(n) {
+  const rounded = Math.max(16, Math.round(n));
+  return rounded % 2 === 0 ? rounded : rounded - 1;
+}
 
-  if (aspectRatio === '9:16') {
-    w = q === 720 ? 720 : 1080;
-    h = q === 720 ? 1280 : 1920;
-  } else if (aspectRatio === '1:1') {
-    w = q === 720 ? 720 : 1080;
-    h = w;
+export function getCanvasDimensions(aspectRatio = state.aspectRatio, quality = state.exportQuality) {
+  const [rw, rh] = ASPECT_RATIOS[aspectRatio] || [9, 16];
+  const shortSide = Number(quality) || 1080;
+
+  let width;
+  let height;
+  if (rw <= rh) {
+    // Portrait or Square: short side is width
+    width = shortSide;
+    height = (shortSide * rh) / rw;
   } else {
-    // 16:9
-    w = q === 720 ? 1280 : 1920;
-    h = q === 720 ? 720 : 1080;
+    // Landscape or Ultrawide: short side is height
+    height = shortSide;
+    width = (shortSide * rw) / rh;
   }
 
-  // Ensure even dimensions for H.264 WebCodecs encoding
   return {
-    width: w % 2 === 0 ? w : w - 1,
-    height: h % 2 === 0 ? h : h - 1,
+    width: makeEven(width),
+    height: makeEven(height),
   };
 }
 
@@ -189,6 +220,7 @@ export function findTimelineEntryAt(timeline, time) {
       return {
         entry,
         localTime: clamped - entry.startTime,
+        globalTime: clamped,
       };
     }
   }
@@ -196,5 +228,6 @@ export function findTimelineEntryAt(timeline, time) {
   return {
     entry: last,
     localTime: Math.max(0, last.duration - 0.001),
+    globalTime: Math.max(0, timeline.totalDuration - 0.001),
   };
 }
