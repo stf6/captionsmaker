@@ -9,7 +9,17 @@ import {
   findTimelineEntryAt,
 } from './state.js';
 import { renderFrame, drawDemoBackground } from './renderer.js';
-import { exportVideo, seekVideoElement } from './exporter.js';
+import { exportVideo } from './exporter.js';
+import {
+  probeVideoClip,
+  loadUrlIntoVideo,
+  seekVideoElement,
+  getActivePreviewVideo,
+  getStandbyPreviewVideo,
+  swapPreviewSlots,
+  pauseAllPreviewVideos,
+  releaseAllPreviewVideos,
+} from './videoPool.js';
 import {
   loadCustomAudioFile,
   hasCustomAudioBuffer,
@@ -17,6 +27,8 @@ import {
   stopLiveAmbient,
   updateLiveAmbientVolume,
 } from './audio.js';
+
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|ogv|3gp|avi)$/i;
 
 const els = {
   aspectRatio: document.getElementById('aspectRatio'),
@@ -76,7 +88,6 @@ const els = {
   popAnimToggle: document.getElementById('popAnimToggle'),
   dimBgToggle: document.getElementById('dimBgToggle'),
 
-  // Hypno Overlay controls
   overlayType: document.getElementById('overlayType'),
   overlayBlend: document.getElementById('overlayBlend'),
   overlayOpacity: document.getElementById('overlayOpacity'),
@@ -88,7 +99,6 @@ const els = {
   overlayColor: document.getElementById('overlayColor'),
   overlayReverse: document.getElementById('overlayReverse'),
 
-  // Meditative Ambient Music controls
   musicPreset: document.getElementById('musicPreset'),
   musicVolume: document.getElementById('musicVolume'),
   musicVolumeVal: document.getElementById('musicVolumeVal'),
@@ -106,15 +116,22 @@ let rafId = null;
 let lastFramePerf = 0;
 let playingEntryIndex = -1;
 let playingVideoEl = null;
+let standbyTargetEntryIdx = -1;
+let standbyReadyPromise = null;
+let isSwitchingClip = false;
+let previewRenderSeq = 0;
+let isImporting = false;
 let toastTimer = null;
 let exportAbortController = null;
 let isAuditioningMusic = false;
 
-function showToast(msg) {
+function showToast(msg, durationMs = 3400) {
   els.toast.textContent = msg;
   els.toast.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => els.toast.classList.add('hidden'), 3400);
+  if (durationMs > 0) {
+    toastTimer = setTimeout(() => els.toast.classList.add('hidden'), durationMs);
+  }
 }
 
 function updateCanvasSize() {
@@ -136,17 +153,17 @@ function stopAuditionMusic() {
 
 function stopPlayback() {
   state.isPlaying = false;
+  isSwitchingClip = false;
   els.playPauseBtn.textContent = 'Play';
   if (rafId) {
     cancelAnimationFrame(rafId);
     rafId = null;
   }
-  if (playingVideoEl) {
-    playingVideoEl.pause();
-    playingVideoEl.muted = true;
-    playingVideoEl = null;
-  }
+  pauseAllPreviewVideos();
+  playingVideoEl = null;
   playingEntryIndex = -1;
+  standbyTargetEntryIdx = -1;
+  standbyReadyPromise = null;
   stopLiveAmbient();
   if (isAuditioningMusic) {
     isAuditioningMusic = false;
@@ -163,23 +180,47 @@ function updateTimelineReadout(timeline) {
 }
 
 async function renderCurrentPreview(shouldSeekVideo = true) {
+  const seq = ++previewRenderSeq;
   const timeline = buildTimeline();
   updateTimelineReadout(timeline);
 
   if (!timeline.entries.length) {
-    renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, null, state.currentTime);
+    renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, null, state.currentTime, null);
     highlightActiveClipCard(null);
     return;
   }
 
   const active = findTimelineEntryAt(timeline, state.currentTime);
-  if (active) {
-    if (shouldSeekVideo && !active.entry.clip.isDemo && active.entry.clip.videoEl) {
-      await seekVideoElement(active.entry.clip.videoEl, active.entry.clipStart + active.localTime);
+  if (!active) return;
+
+  let activeVideo = null;
+  if (!active.entry.clip.isDemo && active.entry.clip.url) {
+    activeVideo = getActivePreviewVideo();
+    if (shouldSeekVideo) {
+      try {
+        await loadUrlIntoVideo(activeVideo, active.entry.clip.url, 8000);
+        if (seq !== previewRenderSeq) return;
+        await seekVideoElement(activeVideo, active.entry.clipStart + active.localTime, {
+          forceWait: false,
+          waitFrame: true,
+          timeoutMs: 1800,
+        });
+        if (seq !== previewRenderSeq) return;
+      } catch {
+        // draw best available frame
+      }
     }
-    renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, active, state.currentTime);
-    highlightActiveClipCard(active.entry.clip.id);
   }
+
+  renderFrame(
+    previewCtx,
+    els.previewCanvas.width,
+    els.previewCanvas.height,
+    active,
+    state.currentTime,
+    activeVideo
+  );
+  highlightActiveClipCard(active.entry.clip.id);
 }
 
 function highlightActiveClipCard(clipId) {
@@ -189,24 +230,89 @@ function highlightActiveClipCard(clipId) {
   });
 }
 
-function preCueNextClip(timeline, currentEntryIdx, currentVideoEl) {
+// Pre-load & seek the next timeline entry into the standby ping-pong video slot
+function preCueNextEntry(timeline, currentEntryIdx) {
+  if (!timeline.entries.length) return;
   const nextIdx = (currentEntryIdx + 1) % timeline.entries.length;
   const nextEntry = timeline.entries[nextIdx];
-  if (
-    nextEntry &&
-    !nextEntry.clip.isDemo &&
-    nextEntry.clip.videoEl &&
-    nextEntry.clip.videoEl !== currentVideoEl
-  ) {
-    const nv = nextEntry.clip.videoEl;
-    nv.pause();
-    if (Math.abs(nv.currentTime - nextEntry.clipStart) > 0.04) {
-      try {
-        nv.currentTime = nextEntry.clipStart;
-      } catch {
-        // ignore
-      }
+  if (!nextEntry || nextEntry.clip.isDemo || !nextEntry.clip.url) {
+    standbyTargetEntryIdx = -1;
+    standbyReadyPromise = null;
+    return;
+  }
+
+  standbyTargetEntryIdx = nextIdx;
+  const standby = getStandbyPreviewVideo();
+  standby.pause();
+  standby.muted = true;
+
+  standbyReadyPromise = (async () => {
+    try {
+      await loadUrlIntoVideo(standby, nextEntry.clip.url, 8000);
+      await seekVideoElement(standby, nextEntry.clipStart, {
+        forceWait: false,
+        waitFrame: true,
+        timeoutMs: 1800,
+      });
+    } catch {
+      // ignore if superseded
     }
+  })();
+}
+
+async function activatePlaybackEntry(timeline, active) {
+  const entry = active.entry;
+  const clip = entry.clip;
+  playingEntryIndex = entry.entryIndex;
+  highlightActiveClipCard(clip.id);
+
+  if (clip.isDemo || !clip.url) {
+    pauseAllPreviewVideos();
+    playingVideoEl = null;
+    preCueNextEntry(timeline, entry.entryIndex);
+    return;
+  }
+
+  isSwitchingClip = true;
+  try {
+    const standby = getStandbyPreviewVideo();
+    let targetVideo = null;
+
+    // If standby slot already pre-cued this exact entry, swap instantaneously!
+    if (standbyTargetEntryIdx === entry.entryIndex && standby.dataset.clipUrl === clip.url) {
+      if (standbyReadyPromise) {
+        await Promise.race([standbyReadyPromise, new Promise((r) => setTimeout(r, 350))]);
+      }
+      if (!state.isPlaying) return;
+      targetVideo = swapPreviewSlots();
+    } else {
+      pauseAllPreviewVideos();
+      targetVideo = getActivePreviewVideo();
+      await loadUrlIntoVideo(targetVideo, clip.url, 8000);
+      if (!state.isPlaying) return;
+      await seekVideoElement(targetVideo, entry.clipStart + active.localTime, {
+        forceWait: true,
+        waitFrame: true,
+        timeoutMs: 2000,
+      });
+      if (!state.isPlaying) return;
+    }
+
+    playingVideoEl = targetVideo;
+    playingVideoEl.muted = state.audioMode === 'mute';
+    const desired = entry.clipStart + active.localTime;
+    if (Math.abs(playingVideoEl.currentTime - desired) > 0.08) {
+      await seekVideoElement(playingVideoEl, desired, { forceWait: false, waitFrame: false, timeoutMs: 800 });
+      if (!state.isPlaying) return;
+    }
+
+    playingVideoEl.play().catch(() => {});
+
+    // Immediately pre-cue the next clip in the other ping-pong slot
+    preCueNextEntry(timeline, entry.entryIndex);
+  } finally {
+    isSwitchingClip = false;
+    lastFramePerf = performance.now();
   }
 }
 
@@ -223,29 +329,28 @@ async function startPlayback() {
     state.currentTime = 0;
   }
 
-  // Pre-cue initial clip before clock starts so opening frame has zero hitch
-  const initialActive = findTimelineEntryAt(timeline, state.currentTime);
-  if (initialActive && !initialActive.entry.clip.isDemo && initialActive.entry.clip.videoEl) {
-    await seekVideoElement(
-      initialActive.entry.clip.videoEl,
-      initialActive.entry.clipStart + initialActive.localTime
-    );
-  }
-
   state.isPlaying = true;
   els.playPauseBtn.textContent = 'Pause';
-  lastFramePerf = performance.now();
   playingEntryIndex = -1;
+  standbyTargetEntryIdx = -1;
+  standbyReadyPromise = null;
 
-  // Start meditative ambient soundtrack synced with playback
+  const initialActive = findTimelineEntryAt(timeline, state.currentTime);
+  if (initialActive) {
+    await activatePlaybackEntry(timeline, initialActive);
+    if (!state.isPlaying) return;
+  }
+
   if (state.music.preset !== 'none') {
     const remaining = Math.max(2, timeline.totalDuration - state.currentTime);
     startLiveAmbient(state.music, remaining + 2);
   }
 
+  lastFramePerf = performance.now();
+
   const step = (now) => {
     if (!state.isPlaying) return;
-    const rawDt = Math.min(0.08, (now - lastFramePerf) / 1000);
+    const rawDt = Math.min(0.06, Math.max(0, (now - lastFramePerf) / 1000));
     lastFramePerf = now;
 
     const tl = buildTimeline();
@@ -254,9 +359,10 @@ async function startPlayback() {
       return;
     }
 
-    // Hold timeline progression briefly if active video element is mid-seek so clips never stutter/drop opening frames
-    const waitingForSeek = Boolean(playingVideoEl && (playingVideoEl.seeking || playingVideoEl.readyState < 2));
-    if (!waitingForSeek) {
+    const waitingVideo =
+      isSwitchingClip || Boolean(playingVideoEl && (playingVideoEl.seeking || playingVideoEl.readyState < 2));
+
+    if (!waitingVideo) {
       state.currentTime += rawDt;
     }
 
@@ -270,32 +376,22 @@ async function startPlayback() {
 
     const active = findTimelineEntryAt(tl, state.currentTime);
     if (active) {
-      if (active.entry.entryIndex !== playingEntryIndex) {
-        if (playingVideoEl) {
-          playingVideoEl.pause();
-          playingVideoEl.muted = true;
-        }
-        playingEntryIndex = active.entry.entryIndex;
-        const clip = active.entry.clip;
-        if (!clip.isDemo && clip.videoEl) {
-          playingVideoEl = clip.videoEl;
-          playingVideoEl.muted = state.audioMode === 'mute';
-          const desired = active.entry.clipStart + active.localTime;
-          if (Math.abs(playingVideoEl.currentTime - desired) > 0.05) {
-            playingVideoEl.currentTime = desired;
-          }
-          playingVideoEl.play().catch(() => {});
-        } else {
-          playingVideoEl = null;
-        }
-
-        // Pre-cue the upcoming clip while this one plays
-        preCueNextClip(tl, playingEntryIndex, playingVideoEl);
-        highlightActiveClipCard(clip.id);
+      if (active.entry.entryIndex !== playingEntryIndex && !isSwitchingClip) {
+        activatePlaybackEntry(tl, active);
       }
 
-      if (!playingVideoEl || (!playingVideoEl.seeking && playingVideoEl.readyState >= 2)) {
-        renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, active, state.currentTime);
+      if (!isSwitchingClip) {
+        const videoForFrame = active.entry.clip.isDemo ? null : playingVideoEl;
+        if (!videoForFrame || (!videoForFrame.seeking && videoForFrame.readyState >= 2)) {
+          renderFrame(
+            previewCtx,
+            els.previewCanvas.width,
+            els.previewCanvas.height,
+            active,
+            state.currentTime,
+            videoForFrame
+          );
+        }
       }
       updateTimelineReadout(tl);
     }
@@ -562,34 +658,18 @@ function moveClip(index, dir) {
   renderCurrentPreview(true);
 }
 
-async function duplicateClip(index) {
+function duplicateClip(index) {
   const orig = state.clips[index];
   if (!orig) return;
   stopPlayback();
 
-  if (orig.isDemo) {
-    state.clips.splice(index + 1, 0, {
-      ...orig,
-      id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name: `${orig.name} (copy)`,
-    });
-  } else {
-    const videoEl = document.createElement('video');
-    videoEl.src = orig.url;
-    videoEl.muted = true;
-    videoEl.playsInline = true;
-    videoEl.preload = 'auto';
-    await new Promise((r) => {
-      videoEl.addEventListener('loadedmetadata', r, { once: true });
-      videoEl.load();
-    });
-    state.clips.splice(index + 1, 0, {
-      ...orig,
-      id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name: `${orig.name} (copy)`,
-      videoEl,
-    });
-  }
+  const clonedUrl = !orig.isDemo && orig.file ? URL.createObjectURL(orig.file) : orig.url;
+  state.clips.splice(index + 1, 0, {
+    ...orig,
+    id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name: `${orig.name} (copy)`,
+    url: clonedUrl,
+  });
 
   renderClipList();
   renderCurrentPreview(true);
@@ -598,87 +678,81 @@ async function duplicateClip(index) {
 function removeClip(index) {
   stopPlayback();
   const [removed] = state.clips.splice(index, 1);
-  if (removed && removed.videoEl) {
-    removed.videoEl.pause();
+  if (removed && !removed.isDemo && removed.url) {
+    const stillUsed = state.clips.some((c) => c.url === removed.url);
+    if (!stillUsed) {
+      URL.revokeObjectURL(removed.url);
+    }
+  }
+  if (!state.clips.length) {
+    releaseAllPreviewVideos();
   }
   state.currentTime = 0;
   renderClipList();
   renderCurrentPreview(true);
 }
 
-// ---------- File Ingestion ----------
-function captureVideoThumb(videoEl) {
-  const c = document.createElement('canvas');
-  c.width = 96;
-  c.height = 128;
-  const ctx = c.getContext('2d');
-  const vw = videoEl.videoWidth || 96;
-  const vh = videoEl.videoHeight || 128;
-  const targetRatio = c.width / c.height;
-  const ratio = vw / vh;
-  let sx = 0,
-    sy = 0,
-    sw = vw,
-    sh = vh;
-  if (ratio > targetRatio) {
-    sw = vh * targetRatio;
-    sx = (vw - sw) / 2;
-  } else {
-    sh = vw / targetRatio;
-    sy = (vh - sh) / 2;
-  }
-  ctx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, c.width, c.height);
-  return c.toDataURL('image/jpeg', 0.7);
-}
-
+// ---------- Single-Decoder Sequential File Ingestion ----------
 async function addVideoFiles(fileList) {
-  const files = Array.from(fileList).filter((f) => f.type.startsWith('video/'));
+  if (isImporting) {
+    showToast('Already importing clips — please wait a moment.');
+    return;
+  }
+
+  const files = Array.from(fileList).filter(
+    (f) => (f.type && f.type.startsWith('video/')) || VIDEO_EXT_RE.test(f.name || '')
+  );
   if (!files.length) {
     showToast('Please select video files (MP4, MOV, WebM).');
     return;
   }
 
+  isImporting = true;
   stopPlayback();
+  // Free preview decoders during import so the single probe decoder never hits mobile hardware limits
+  releaseAllPreviewVideos();
 
-  for (const file of files) {
-    const url = URL.createObjectURL(file);
-    const videoEl = document.createElement('video');
-    videoEl.src = url;
-    videoEl.muted = true;
-    videoEl.playsInline = true;
-    videoEl.preload = 'auto';
+  let addedCount = 0;
+  let failedCount = 0;
 
-    try {
-      await new Promise((resolve, reject) => {
-        videoEl.addEventListener('loadedmetadata', resolve, { once: true });
-        videoEl.addEventListener('error', reject, { once: true });
-        videoEl.load();
-      });
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      showToast(`Importing clip ${i + 1} / ${files.length}…`, 0);
+      const url = URL.createObjectURL(file);
 
-      const duration = Math.max(0.2, videoEl.duration || 1);
-      await seekVideoElement(videoEl, Math.min(0.2, duration / 2), { forceWait: true });
-      const thumbUrl = captureVideoThumb(videoEl);
-
-      state.clips.push({
-        id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name,
-        isDemo: false,
-        url,
-        videoEl,
-        duration,
-        trimStart: 0,
-        trimDuration: Math.min(state.globalTrimDuration, duration),
-        thumbUrl,
-      });
-    } catch {
-      URL.revokeObjectURL(url);
-      showToast(`Could not load ${file.name}`);
+      try {
+        const meta = await probeVideoClip(url);
+        state.clips.push({
+          id: `clip_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name,
+          isDemo: false,
+          file,
+          url,
+          duration: meta.duration,
+          trimStart: 0,
+          trimDuration: Math.min(state.globalTrimDuration, meta.duration),
+          thumbUrl: meta.thumbUrl,
+        });
+        addedCount += 1;
+        renderClipList();
+      } catch {
+        URL.revokeObjectURL(url);
+        failedCount += 1;
+      }
     }
+  } finally {
+    isImporting = false;
   }
 
   renderClipList();
-  renderCurrentPreview(true);
-  showToast(`Added ${files.length} clip${files.length === 1 ? '' : 's'}.`);
+  await renderCurrentPreview(true);
+
+  if (failedCount > 0) {
+    showToast(`Added ${addedCount} clip${addedCount === 1 ? '' : 's'} (${failedCount} unsupported).`);
+  } else {
+    showToast(`Added all ${addedCount} clip${addedCount === 1 ? '' : 's'}!`);
+  }
 }
 
 // ---------- Built-in Animated Demo Clips ----------
@@ -752,7 +826,6 @@ function bindEvents() {
 
   els.loadDemoBtn.addEventListener('click', loadDemoClips);
 
-  // Aspect ratio & low-res preview selector
   els.aspectRatio.addEventListener('change', () => {
     state.aspectRatio = els.aspectRatio.value;
     updateCanvasSize();
@@ -766,7 +839,6 @@ function bindEvents() {
     showToast(`Editing preview set to ${state.previewQuality}p (export stays ${state.exportQuality}p).`);
   });
 
-  // Global Auto-Trim
   const syncGlobalTrim = (val) => {
     const clamped = Math.min(10, Math.max(0.2, Number(val) || 1.0));
     state.globalTrimDuration = Number(clamped.toFixed(1));
@@ -801,7 +873,6 @@ function bindEvents() {
     showToast(`Applied ${state.globalTrimDuration.toFixed(1)}s trim to all clips.`);
   });
 
-  // Transport controls
   els.playPauseBtn.addEventListener('click', () => {
     if (state.isPlaying) stopPlayback();
     else startPlayback();
@@ -813,7 +884,6 @@ function bindEvents() {
     renderCurrentPreview(true);
   });
 
-  // Export options
   els.exportFps.addEventListener('change', () => {
     state.exportFps = Number(els.exportFps.value);
   });
@@ -824,7 +894,6 @@ function bindEvents() {
     state.audioMode = els.audioMode.value;
   });
 
-  // Caption text & splitting
   els.captionInput.addEventListener('input', () => {
     state.captionText = els.captionInput.value;
     renderWordChips();
@@ -846,7 +915,6 @@ function bindEvents() {
     renderCurrentPreview(false);
   });
 
-  // Word color buttons & swatches
   els.allWhiteBtn.addEventListener('click', () => {
     state.wordColors = {};
     renderWordChips();
@@ -891,7 +959,6 @@ function bindEvents() {
     state.brushColor = e.target.value;
   });
 
-  // Typography controls
   els.fontFamily.addEventListener('change', async () => {
     state.style.fontFamily = els.fontFamily.value;
     if (document.fonts) {
@@ -939,7 +1006,7 @@ function bindEvents() {
     renderCurrentPreview(false);
   });
 
-  // ---------- Hypno Overlay Controls ----------
+  // Hypno Overlay controls
   els.overlayType.addEventListener('change', () => {
     state.overlay.type = els.overlayType.value;
     renderCurrentPreview(false);
@@ -978,7 +1045,7 @@ function bindEvents() {
     renderCurrentPreview(false);
   });
 
-  // ---------- Meditative Ambient Music Controls ----------
+  // Meditative Ambient Music controls
   els.musicPreset.addEventListener('change', () => {
     state.music.preset = els.musicPreset.value;
     if (state.music.preset === 'custom' && !hasCustomAudioBuffer()) {
@@ -1040,7 +1107,6 @@ function bindEvents() {
     startLiveAmbient(state.music, 30);
   });
 
-  // Export workflow
   els.exportBtn.addEventListener('click', async () => {
     stopPlayback();
     exportAbortController = new AbortController();
@@ -1082,7 +1148,6 @@ function bindEvents() {
   });
 }
 
-// ---------- Init ----------
 async function init() {
   updateCanvasSize();
   bindEvents();
