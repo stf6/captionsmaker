@@ -1,7 +1,7 @@
-import { state, buildTimeline, findTimelineEntryAt, getCanvasDimensions } from './state.js?v=8';
-import { renderFrame } from './renderer.js?v=8';
-import { renderAmbientAudioBuffer } from './audio.js?v=8';
-import { ensureFocusEmojiLoaded } from './focusPoint.js?v=8';
+import { state, buildTimeline, findTimelineEntryAt, getCanvasDimensions } from './state.js?v=9';
+import { renderFrame } from './renderer.js?v=9';
+import { renderAmbientAudioBuffer } from './audio.js?v=9';
+import { ensureFocusEmojiLoaded } from './focusPoint.js?v=9';
 import {
   createManagedVideo,
   destroyManagedVideo,
@@ -11,7 +11,7 @@ import {
   isVideoFrameBlank,
   releaseAllPreviewVideos,
   sleep,
-} from './videoPool.js?v=8';
+} from './videoPool.js?v=9';
 
 function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -41,22 +41,18 @@ async function loadMp4Muxer() {
   }
 }
 
-// Strict IPPP H.264 configuration (NO B-frame reordering):
-// Hardware High-Profile encoders in 'quality' mode on Android can emit out-of-order B-frames,
-// causing visible back-and-forth jitter on clip cuts in mp4-muxer. Using latencyMode:'realtime'
-// and preferring Constrained Baseline / Main / High without B-frames eliminates export jitter.
 async function pickSupportedAvcConfig(width, height, fps, bitrate) {
   const codecs = [
-    'avc1.42e02a', // Constrained Baseline 4.2 (strictly forbids B-frames, supports 1080x1920)
-    'avc1.42e029', // Constrained Baseline 4.1
-    'avc1.42e028', // Constrained Baseline 4.0
-    'avc1.4d002a', // Main 4.2 (realtime -> zero B-frames)
-    'avc1.4d0028', // Main 4.0
-    'avc1.64002a', // High 4.2 (realtime -> zero B-frames)
-    'avc1.640029', // High 4.1
-    'avc1.640028', // High 4.0
-    'avc1.640032', // High 5.0
-    'avc1.42001f', // Baseline 3.1 (720p)
+    'avc1.42e02a',
+    'avc1.42e029',
+    'avc1.42e028',
+    'avc1.4d002a',
+    'avc1.4d0028',
+    'avc1.64002a',
+    'avc1.640029',
+    'avc1.640028',
+    'avc1.640032',
+    'avc1.42001f',
   ];
 
   const accelModes = ['no-preference', 'prefer-software'];
@@ -752,7 +748,6 @@ export async function exportVideo({ onProgress, onDiagnostic, signal }) {
     await document.fonts.ready;
   }
 
-  // Ensure crisp high-res iOS Apple emoji PNG is loaded before frame 0!
   if (state.focus.enabled && state.focus.mode === 'emoji') {
     onProgress(0.01, 'Loading iOS focus emoji…');
     await ensureFocusEmojiLoaded(state.focus.emoji).catch(() => null);
