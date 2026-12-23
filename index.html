@@ -7,14 +7,14 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=DM+Serif+Display:ital@0;1&family=Inter:wght@400;500;600;700&family=Libre+Baskerville:ital,wght@0,400;0,700;1,400&family=Playfair+Display:ital,wght@0,500;0,700;1,500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=6" />
+  <link rel="stylesheet" href="styles.css?v=7" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-logo">CM</span>
       <div>
-        <h1>CaptionsMaker <span class="badge">v6</span></h1>
+        <h1>CaptionsMaker <span class="badge">v7</span></h1>
         <p class="subtitle">100% browser-based multi-clip caption editor</p>
       </div>
     </div>
@@ -65,11 +65,18 @@
       </div>
 
       <div id="dropZone" class="drop-zone">
-        <input id="fileInput" type="file" accept="video/*" multiple hidden />
+        <!-- Primary input intentionally omits accept="video/*" so Android Chrome opens Files (DocumentsUI)
+             instead of the buggy Android Photo Picker (Chromium Issue 586133901) -->
+        <input id="fileInput" type="file" multiple hidden />
+        <input id="galleryInput" type="file" accept="video/*" multiple hidden />
         <div class="drop-zone-inner">
           <div class="drop-icon">+</div>
-          <p><strong>Drop video clips here</strong> or <button type="button" id="browseBtn" class="link-btn">browse files</button></p>
-          <span class="hint">MP4, MOV, WebM — supports 60+ clips locally</span>
+          <p>
+            <button type="button" id="browseBtn" class="link-btn">Browse Files</button>
+            <span class="hint"> (recommended) · </span>
+            <button type="button" id="galleryBtn" class="link-btn">Gallery</button>
+          </p>
+          <span class="hint">MP4, MOV, WebM — caches locally so clips never go blank</span>
         </div>
       </div>
 
@@ -92,6 +99,12 @@
           </label>
           <button type="button" id="applyAllTrimBtn" class="btn btn-xs btn-ghost">Reset all to trim</button>
         </div>
+        <div class="card-row small-row">
+          <label class="toggle-label" title="Streams imported clips into Chrome's private disk cache (OPFS) so Android never revokes file access mid-edit">
+            <input type="checkbox" id="opfsCacheToggle" checked />
+            <span>Safe local clip cache (prevents Android blank clips)</span>
+          </label>
+        </div>
       </div>
 
       <details id="diagBox" class="diag-box hidden" open>
@@ -108,7 +121,7 @@
 
       <div id="clipList" class="clip-list">
         <div class="empty-state">
-          Upload clips above (supports 60+ clips) or click <strong>Try Demo Clips</strong> to test the trim window slider and word-by-word captions.
+          Tap <strong>Browse Files</strong> (recommended on Android — supports 60+ clips) or click <strong>Try Demo Clips</strong>.
         </div>
       </div>
     </section>
@@ -400,6 +413,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script type="module" src="js/app.js?v=6"></script>
+  <script type="module" src="js/app.js?v=7"></script>
 </body>
 </html>
