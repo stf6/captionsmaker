@@ -7,10 +7,10 @@ import {
   getEffectiveTrim,
   buildTimeline,
   findTimelineEntryAt,
-} from './state.js';
-import { renderFrame, drawDemoBackground } from './renderer.js';
-import { exportVideo } from './exporter.js';
-import { inspectVideoFile } from './inspector.js';
+} from './state.js?v=6';
+import { renderFrame, drawDemoBackground } from './renderer.js?v=6';
+import { exportVideo } from './exporter.js?v=6';
+import { inspectVideoFile } from './inspector.js?v=6';
 import {
   probeVideoClip,
   releaseProbeVideo,
@@ -21,19 +21,21 @@ import {
   getPreviewSlotVideo,
   getActivePreviewVideo,
   getStandbyPreviewVideo,
+  resetPreviewSlot,
   cancelSlotJobs,
   isSlotTokenCurrent,
   swapPreviewSlots,
   pauseAllPreviewVideos,
   releaseAllPreviewVideos,
-} from './videoPool.js';
+  sleep,
+} from './videoPool.js?v=6';
 import {
   loadCustomAudioFile,
   hasCustomAudioBuffer,
   startLiveAmbient,
   stopLiveAmbient,
   updateLiveAmbientVolume,
-} from './audio.js';
+} from './audio.js?v=6';
 
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|ogv|3gp|avi)$/i;
 const MAX_PLAYBACK_STALL_MS = 550;
@@ -230,10 +232,29 @@ function updateTimelineReadout(timeline) {
 
 async function loadSlotSafe(slotIndex, url, targetTime, { waitFrame = true, timeoutMs = 4500 } = {}) {
   const token = cancelSlotJobs(slotIndex);
-  const v = getPreviewSlotVideo(slotIndex);
+  let v = getPreviewSlotVideo(slotIndex);
 
-  await loadUrlIntoVideo(v, url, timeoutMs);
-  if (!isSlotTokenCurrent(slotIndex, token)) return null;
+  try {
+    await loadUrlIntoVideo(v, url, timeoutMs);
+    if (!isSlotTokenCurrent(slotIndex, token)) return null;
+  } catch (err) {
+    if (!isSlotTokenCurrent(slotIndex, token)) return null;
+    // Discard wedged slot decoder and retry once on a clean <video>
+    v = resetPreviewSlot(slotIndex);
+    const retryToken = cancelSlotJobs(slotIndex);
+    await sleep(90);
+    if (!isSlotTokenCurrent(slotIndex, retryToken)) return null;
+    await loadUrlIntoVideo(v, url, timeoutMs);
+    if (!isSlotTokenCurrent(slotIndex, retryToken)) return null;
+    await seekVideoElement(v, targetTime, {
+      forceWait: false,
+      waitFrame,
+      timeoutMs: Math.min(2200, timeoutMs),
+      postSeekWaitMs: 240,
+    });
+    if (!isSlotTokenCurrent(slotIndex, retryToken)) return null;
+    return v;
+  }
 
   await seekVideoElement(v, targetTime, {
     forceWait: false,
@@ -346,13 +367,12 @@ async function activatePlaybackEntry(timeline, active, epoch) {
     const standby = getStandbyPreviewVideo();
     let targetVideo = null;
 
-    // Only swap to standby if it actually finished loading this exact URL with valid video frames!
     if (standbyTargetEntryIdx === entry.entryIndex && standby.dataset.clipUrl === clip.url) {
       if (standbyReadyPromise) {
         await Promise.race([standbyReadyPromise, new Promise((r) => setTimeout(r, 900))]);
       }
       if (!state.isPlaying || epoch !== playbackEpoch) return;
-      if (standby.readyState >= 2 && standby.videoWidth > 0 && !standby.error) {
+      if (!standby._discarded && standby.readyState >= 2 && standby.videoWidth > 0 && !standby.error) {
         targetVideo = swapPreviewSlots();
       }
     }
@@ -365,7 +385,7 @@ async function activatePlaybackEntry(timeline, active, epoch) {
           activeIdx,
           clip.url,
           entry.clipStart + active.localTime,
-          { waitFrame: true, timeoutMs: 2600 }
+          { waitFrame: true, timeoutMs: 2800 }
         );
       } catch (err) {
         targetVideo = null;
@@ -382,7 +402,7 @@ async function activatePlaybackEntry(timeline, active, epoch) {
     }
 
     playingVideoEl = targetVideo;
-    if (playingVideoEl && !playingVideoEl.error && playingVideoEl.readyState >= 2) {
+    if (playingVideoEl && !playingVideoEl._discarded && !playingVideoEl.error && playingVideoEl.readyState >= 2) {
       playingVideoEl.muted = state.audioMode === 'mute';
       const desired = entry.clipStart + active.localTime;
       if (Math.abs(playingVideoEl.currentTime - desired) > 0.14) {
@@ -454,13 +474,12 @@ async function startPlayback() {
       return;
     }
 
-    // Never allow a hung clip switch to lock playback forever
     if (isSwitchingClip && switchStartedPerf > 0 && now - switchStartedPerf > MAX_SWITCH_BLOCK_MS) {
       isSwitchingClip = false;
       switchStartedPerf = 0;
     }
 
-    const videoBroken = Boolean(playingVideoEl && playingVideoEl.error);
+    const videoBroken = Boolean(playingVideoEl && (playingVideoEl._discarded || playingVideoEl.error));
     const videoBuffering =
       !videoBroken &&
       (isSwitchingClip || Boolean(playingVideoEl && (playingVideoEl.seeking || playingVideoEl.readyState < 2)));
@@ -488,7 +507,9 @@ async function startPlayback() {
       }
 
       const videoForFrame =
-        active.entry.clip.isDemo || !playingVideoEl || playingVideoEl.error ? null : playingVideoEl;
+        active.entry.clip.isDemo || !playingVideoEl || playingVideoEl._discarded || playingVideoEl.error
+          ? null
+          : playingVideoEl;
 
       if (!isSwitchingClip && (!videoForFrame || (!videoForFrame.seeking && videoForFrame.readyState >= 2))) {
         renderFrame(
@@ -500,7 +521,6 @@ async function startPlayback() {
           videoForFrame
         );
       } else if (stallAccumMs >= MAX_PLAYBACK_STALL_MS || isSwitchingClip) {
-        // Keep captions & overlay alive during a slow/broken clip instead of freezing the canvas
         renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, active, state.currentTime, null);
       }
 
@@ -944,8 +964,10 @@ async function addVideoFiles(fileList) {
       }
     }
   } finally {
-    // Release the single probe decoder ONCE after the whole batch finishes
+    // Discard the single probe decoder ONCE after the whole batch finishes
     releaseProbeVideo();
+    // Clear fileInput only AFTER all files have been read so Android Photo Picker URIs stay valid
+    els.fileInput.value = '';
     isImporting = false;
   }
 
@@ -954,7 +976,7 @@ async function addVideoFiles(fileList) {
 
   if (failedCount > 0 || warningCount > 0) {
     showToast(
-      `Imported ${addedCount}/${files.length} clips (${failedCount} failed, ${warningCount} flagged — see Diagnostics below).`,
+      `Imported ${addedCount}/${files.length} clips (${failedCount} failed, ${warningCount} flagged — see Diagnostics).`,
       6500
     );
   } else {
@@ -1019,7 +1041,6 @@ function bindEvents() {
   els.browseBtn.addEventListener('click', () => els.fileInput.click());
   els.fileInput.addEventListener('change', (e) => {
     if (e.target.files?.length) addVideoFiles(e.target.files);
-    els.fileInput.value = '';
   });
 
   if (els.clearAllClipsBtn) {
@@ -1028,7 +1049,7 @@ function bindEvents() {
 
   if (els.copyDiagBtn) {
     els.copyDiagBtn.addEventListener('click', async () => {
-      const header = `UA: ${navigator.userAgent}\nClips: ${state.clips.length}\n`;
+      const header = `Build: v6\nUA: ${navigator.userAgent}\nClips: ${state.clips.length}\n`;
       const text = header + diagnosticEntries.join('\n');
       try {
         await navigator.clipboard.writeText(text);
