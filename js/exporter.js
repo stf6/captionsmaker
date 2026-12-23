@@ -1,6 +1,6 @@
-import { state, buildTimeline, findTimelineEntryAt, getCanvasDimensions } from './state.js';
-import { renderFrame } from './renderer.js';
-import { renderAmbientAudioBuffer } from './audio.js';
+import { state, buildTimeline, findTimelineEntryAt, getCanvasDimensions } from './state.js?v=6';
+import { renderFrame } from './renderer.js?v=6';
+import { renderAmbientAudioBuffer } from './audio.js?v=6';
 import {
   createManagedVideo,
   destroyManagedVideo,
@@ -10,7 +10,7 @@ import {
   isVideoFrameBlank,
   releaseAllPreviewVideos,
   sleep,
-} from './videoPool.js';
+} from './videoPool.js?v=6';
 
 function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -351,24 +351,24 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false });
 
-  // Single REUSABLE export <video> element with atomic src switching
-  const exportVideo = createManagedVideo();
+  // Single REUSABLE export <video> element; only discarded & recreated if an error occurs
+  let exportVideo = createManagedVideo();
   const frameDurationUs = Math.round(1_000_000 / fps);
   let globalFrameIdx = 0;
   const failedClips = [];
 
-  const loadExportClip = async (clipUrl, clipStart) => {
-    await loadUrlIntoVideo(exportVideo, clipUrl, 12000);
-    await seekVideoElement(exportVideo, clipStart, {
+  const loadExportClipOn = async (v, clipUrl, clipStart) => {
+    await loadUrlIntoVideo(v, clipUrl, 12000);
+    await seekVideoElement(v, clipStart, {
       forceWait: true,
       waitFrame: true,
       timeoutMs: 3200,
       postSeekWaitMs: 520,
     });
 
-    if (isVideoFrameBlank(exportVideo)) {
-      await primeVideoDecoder(exportVideo);
-      await seekVideoElement(exportVideo, clipStart, {
+    if (isVideoFrameBlank(v)) {
+      await primeVideoDecoder(v);
+      await seekVideoElement(v, clipStart, {
         forceWait: true,
         waitFrame: true,
         timeoutMs: 3200,
@@ -389,14 +389,15 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
           `Loading clip ${pIdx + 1}/${entryPlans.length} (${clip.name})…`
         );
         try {
-          await loadExportClip(clip.url, entry.clipStart);
+          await loadExportClipOn(exportVideo, clip.url, entry.clipStart);
           clipReady = true;
         } catch (err1) {
-          // Retry once cleanly with atomic overwrite (no empty load() error storm)
+          // Discard wedged decoder and retry once on a clean new <video>
+          destroyManagedVideo(exportVideo);
           await sleep(160);
+          exportVideo = createManagedVideo();
           try {
-            exportVideo.dataset.clipUrl = '';
-            await loadExportClip(clip.url, entry.clipStart);
+            await loadExportClipOn(exportVideo, clip.url, entry.clipStart);
             clipReady = true;
           } catch (err2) {
             clipReady = false;
@@ -743,7 +744,7 @@ export async function exportVideo({ onProgress, onDiagnostic, signal }) {
   }
 
   releaseAllPreviewVideos();
-  await sleep(80);
+  await sleep(100);
 
   const { width, height } = getCanvasDimensions(state.aspectRatio, state.exportQuality);
   const fps = Number(state.exportFps) || 30;
