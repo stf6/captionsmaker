@@ -7,17 +7,18 @@ import {
   getEffectiveTrim,
   buildTimeline,
   findTimelineEntryAt,
-} from './state.js?v=7';
-import { renderFrame, drawDemoBackground } from './renderer.js?v=7';
-import { exportVideo } from './exporter.js?v=7';
-import { inspectVideoFile } from './inspector.js?v=7';
+} from './state.js?v=8';
+import { renderFrame, drawDemoBackground, drawVideoCover } from './renderer.js?v=8';
+import { exportVideo } from './exporter.js?v=8';
+import { inspectVideoFile } from './inspector.js?v=8';
+import { ensureFocusEmojiLoaded, extractPrimaryEmoji } from './focusPoint.js?v=8';
 import {
   isOpfsSupported,
   clearOpfsCache,
   removeOpfsFile,
   stageFileToOpfs,
   looksLikeAndroidPhotoPickerFile,
-} from './storage.js?v=7';
+} from './storage.js?v=8';
 import {
   probeVideoClip,
   releaseProbeVideo,
@@ -35,14 +36,14 @@ import {
   pauseAllPreviewVideos,
   releaseAllPreviewVideos,
   sleep,
-} from './videoPool.js?v=7';
+} from './videoPool.js?v=8';
 import {
   loadCustomAudioFile,
   hasCustomAudioBuffer,
   startLiveAmbient,
   stopLiveAmbient,
   updateLiveAmbientVolume,
-} from './audio.js?v=7';
+} from './audio.js?v=8';
 
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|ogv|3gp|avi)$/i;
 const MAX_PLAYBACK_STALL_MS = 550;
@@ -117,6 +118,20 @@ const els = {
   popAnimToggle: document.getElementById('popAnimToggle'),
   dimBgToggle: document.getElementById('dimBgToggle'),
 
+  // Center Focus Point controls
+  focusEnabled: document.getElementById('focusEnabled'),
+  focusMode: document.getElementById('focusMode'),
+  focusEmojiInput: document.getElementById('focusEmojiInput'),
+  focusEmojiRow: document.getElementById('focusEmojiRow'),
+  emojiQuickBar: document.getElementById('emojiQuickBar'),
+  focusSize: document.getElementById('focusSize'),
+  focusSizeVal: document.getElementById('focusSizeVal'),
+  focusCaptionGap: document.getElementById('focusCaptionGap'),
+  focusCaptionGapVal: document.getElementById('focusCaptionGapVal'),
+  focusPulse: document.getElementById('focusPulse'),
+  focusGlow: document.getElementById('focusGlow'),
+  focusGlowColor: document.getElementById('focusGlowColor'),
+
   overlayType: document.getElementById('overlayType'),
   overlayBlend: document.getElementById('overlayBlend'),
   overlayOpacity: document.getElementById('overlayOpacity'),
@@ -141,13 +156,21 @@ const els = {
 };
 
 const previewCtx = els.previewCanvas.getContext('2d');
+
+// Offscreen last-valid-video-frame buffer so clip switches NEVER flash solid black
+const lastVideoCanvas = document.createElement('canvas');
+const lastVideoCtx = lastVideoCanvas.getContext('2d');
+let hasLastVideoFrame = false;
+
 let rafId = null;
 let lastFramePerf = 0;
 let playbackEpoch = 0;
 let playingEntryIndex = -1;
 let playingVideoEl = null;
 let standbyTargetEntryIdx = -1;
+let standbyReadyEntryIdx = -1;
 let standbyReadyPromise = null;
+let preCueTimer = null;
 let isSwitchingClip = false;
 let switchStartedPerf = 0;
 let stallAccumMs = 0;
@@ -196,9 +219,31 @@ function updateCanvasSize() {
   const { width, height } = getCanvasDimensions(state.aspectRatio, state.previewQuality);
   els.previewCanvas.width = width;
   els.previewCanvas.height = height;
+  lastVideoCanvas.width = width;
+  lastVideoCanvas.height = height;
+  hasLastVideoFrame = false;
   if (els.previewResBadge) {
     els.previewResBadge.textContent = `Edit: ${width}×${height}`;
   }
+}
+
+function snapshotVideoFrame(videoEl) {
+  if (!videoEl || videoEl._discarded || videoEl.readyState < 2 || !videoEl.videoWidth) return;
+  const ok = drawVideoCover(lastVideoCtx, videoEl, lastVideoCanvas.width, lastVideoCanvas.height);
+  if (ok) hasLastVideoFrame = true;
+}
+
+function drawPreviewWithHold(active, time, videoEl) {
+  const onEmojiLoaded = () => {
+    if (!state.isPlaying) renderCurrentPreview(false);
+  };
+  if (videoEl && !videoEl._discarded && !videoEl.seeking && videoEl.readyState >= 2) {
+    snapshotVideoFrame(videoEl);
+  }
+  renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, active, time, videoEl, {
+    fallbackVideoCanvas: hasLastVideoFrame ? lastVideoCanvas : null,
+    onEmojiLoaded,
+  });
 }
 
 function stopAuditionMusic() {
@@ -215,6 +260,8 @@ function stopPlayback() {
   isSwitchingClip = false;
   switchStartedPerf = 0;
   stallAccumMs = 0;
+  clearTimeout(preCueTimer);
+  preCueTimer = null;
   els.playPauseBtn.textContent = 'Play';
   if (rafId) {
     cancelAnimationFrame(rafId);
@@ -224,6 +271,7 @@ function stopPlayback() {
   playingVideoEl = null;
   playingEntryIndex = -1;
   standbyTargetEntryIdx = -1;
+  standbyReadyEntryIdx = -1;
   standbyReadyPromise = null;
   stopLiveAmbient();
   if (isAuditioningMusic) {
@@ -259,7 +307,7 @@ async function loadSlotSafe(slotIndex, url, targetTime, { waitFrame = true, time
       forceWait: false,
       waitFrame,
       timeoutMs: Math.min(2200, timeoutMs),
-      postSeekWaitMs: 240,
+      postSeekWaitMs: 200,
     });
     if (!isSlotTokenCurrent(slotIndex, retryToken)) return null;
     return v;
@@ -269,7 +317,7 @@ async function loadSlotSafe(slotIndex, url, targetTime, { waitFrame = true, time
     forceWait: false,
     waitFrame,
     timeoutMs: Math.min(2200, timeoutMs),
-    postSeekWaitMs: 240,
+    postSeekWaitMs: 200,
   });
   if (!isSlotTokenCurrent(slotIndex, token)) return null;
 
@@ -282,7 +330,8 @@ async function renderCurrentPreview(shouldSeekVideo = true) {
   updateTimelineReadout(timeline);
 
   if (!timeline.entries.length) {
-    renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, null, state.currentTime, null);
+    hasLastVideoFrame = false;
+    drawPreviewWithHold(null, state.currentTime, null);
     highlightActiveClipCard(null);
     return;
   }
@@ -315,14 +364,7 @@ async function renderCurrentPreview(shouldSeekVideo = true) {
     }
   }
 
-  renderFrame(
-    previewCtx,
-    els.previewCanvas.width,
-    els.previewCanvas.height,
-    active,
-    state.currentTime,
-    activeVideo
-  );
+  drawPreviewWithHold(active, state.currentTime, activeVideo);
   highlightActiveClipCard(active.entry.clip.id);
 }
 
@@ -333,26 +375,85 @@ function highlightActiveClipCard(clipId) {
   });
 }
 
-function preCueNextEntry(timeline, currentEntryIdx, epoch) {
+// Staggered standby pre-cue: waits 130ms after clip starts playing so decoder bandwidth
+// stays 100% dedicated to the newly cut clip's opening frames (prevents post-cut stutter).
+function schedulePreCueNextEntry(timeline, currentEntryIdx, epoch) {
+  clearTimeout(preCueTimer);
+  standbyTargetEntryIdx = -1;
+  standbyReadyEntryIdx = -1;
+  standbyReadyPromise = null;
+
   if (!timeline.entries.length || epoch !== playbackEpoch) return;
   const nextIdx = (currentEntryIdx + 1) % timeline.entries.length;
   const nextEntry = timeline.entries[nextIdx];
   if (!nextEntry || nextEntry.clip.isDemo || !nextEntry.clip.url) {
-    standbyTargetEntryIdx = -1;
-    standbyReadyPromise = null;
     return;
   }
 
-  standbyTargetEntryIdx = nextIdx;
-  const standbySlotIdx = getStandbySlotIndex();
-  const standby = getStandbyPreviewVideo();
-  standby.pause();
-  standby.muted = true;
+  const currentDurMs = (timeline.entries[currentEntryIdx]?.duration || 1.0) * 1000;
+  const delayMs = currentDurMs > 450 ? 130 : 35;
 
-  standbyReadyPromise = loadSlotSafe(standbySlotIdx, nextEntry.clip.url, nextEntry.clipStart, {
-    waitFrame: true,
-    timeoutMs: 3200,
-  }).catch(() => null);
+  preCueTimer = setTimeout(() => {
+    if (!state.isPlaying || epoch !== playbackEpoch) return;
+    standbyTargetEntryIdx = nextIdx;
+    const standbySlotIdx = getStandbySlotIndex();
+    const standby = getStandbyPreviewVideo();
+    standby.pause();
+    standby.muted = true;
+
+    standbyReadyPromise = loadSlotSafe(standbySlotIdx, nextEntry.clip.url, nextEntry.clipStart, {
+      waitFrame: true,
+      timeoutMs: 3200,
+    })
+      .then((loaded) => {
+        if (
+          loaded &&
+          state.isPlaying &&
+          epoch === playbackEpoch &&
+          standbyTargetEntryIdx === nextIdx &&
+          !loaded._discarded &&
+          loaded.readyState >= 2 &&
+          loaded.videoWidth > 0 &&
+          !loaded.error
+        ) {
+          standbyReadyEntryIdx = nextIdx;
+        }
+        return loaded;
+      })
+      .catch(() => null);
+  }, delayMs);
+}
+
+// Synchronous zero-latency swap when standby is ALREADY loaded & seeked!
+function trySyncSwapToEntry(timeline, active, epoch) {
+  const entry = active.entry;
+  const clip = entry.clip;
+  if (clip.isDemo || !clip.url) return false;
+  if (standbyReadyEntryIdx !== entry.entryIndex) return false;
+
+  const standby = getStandbyPreviewVideo();
+  if (
+    !standby ||
+    standby._discarded ||
+    standby.error ||
+    standby.dataset.clipUrl !== clip.url ||
+    standby.readyState < 2 ||
+    !standby.videoWidth
+  ) {
+    return false;
+  }
+
+  playingEntryIndex = entry.entryIndex;
+  stallAccumMs = 0;
+  highlightActiveClipCard(clip.id);
+
+  const targetVideo = swapPreviewSlots();
+  playingVideoEl = targetVideo;
+  playingVideoEl.muted = state.audioMode === 'mute';
+  playingVideoEl.play().catch(() => {});
+
+  schedulePreCueNextEntry(timeline, entry.entryIndex, epoch);
+  return true;
 }
 
 async function activatePlaybackEntry(timeline, active, epoch) {
@@ -365,7 +466,7 @@ async function activatePlaybackEntry(timeline, active, epoch) {
   if (clip.isDemo || !clip.url) {
     pauseAllPreviewVideos();
     playingVideoEl = null;
-    preCueNextEntry(timeline, entry.entryIndex, epoch);
+    schedulePreCueNextEntry(timeline, entry.entryIndex, epoch);
     return;
   }
 
@@ -378,7 +479,7 @@ async function activatePlaybackEntry(timeline, active, epoch) {
 
     if (standbyTargetEntryIdx === entry.entryIndex && standby.dataset.clipUrl === clip.url) {
       if (standbyReadyPromise) {
-        await Promise.race([standbyReadyPromise, new Promise((r) => setTimeout(r, 900))]);
+        await Promise.race([standbyReadyPromise, new Promise((r) => setTimeout(r, 850))]);
       }
       if (!state.isPlaying || epoch !== playbackEpoch) return;
       if (!standby._discarded && standby.readyState >= 2 && standby.videoWidth > 0 && !standby.error) {
@@ -426,7 +527,7 @@ async function activatePlaybackEntry(timeline, active, epoch) {
       playingVideoEl.play().catch(() => {});
     }
 
-    preCueNextEntry(timeline, entry.entryIndex, epoch);
+    schedulePreCueNextEntry(timeline, entry.entryIndex, epoch);
   } finally {
     if (epoch === playbackEpoch) {
       isSwitchingClip = false;
@@ -445,6 +546,10 @@ async function startPlayback() {
 
   stopAuditionMusic();
 
+  if (state.focus.enabled && state.focus.mode === 'emoji') {
+    await ensureFocusEmojiLoaded(state.focus.emoji).catch(() => null);
+  }
+
   if (state.currentTime >= timeline.totalDuration - 0.04) {
     state.currentTime = 0;
   }
@@ -455,6 +560,7 @@ async function startPlayback() {
   els.playPauseBtn.textContent = 'Pause';
   playingEntryIndex = -1;
   standbyTargetEntryIdx = -1;
+  standbyReadyEntryIdx = -1;
   standbyReadyPromise = null;
   stallAccumMs = 0;
 
@@ -512,27 +618,23 @@ async function startPlayback() {
     const active = findTimelineEntryAt(tl, state.currentTime);
     if (active) {
       if (active.entry.entryIndex !== playingEntryIndex && !isSwitchingClip) {
-        activatePlaybackEntry(tl, active, epoch);
+        // Try instant synchronous swap first (0ms cut!), otherwise async load with last-frame hold
+        if (!trySyncSwapToEntry(tl, active, epoch)) {
+          activatePlaybackEntry(tl, active, epoch);
+        }
       }
 
-      const videoForFrame =
-        active.entry.clip.isDemo || !playingVideoEl || playingVideoEl._discarded || playingVideoEl.error
-          ? null
-          : playingVideoEl;
+      const activeVidValid =
+        !active.entry.clip.isDemo &&
+        playingVideoEl &&
+        !playingVideoEl._discarded &&
+        !playingVideoEl.error &&
+        !playingVideoEl.seeking &&
+        playingVideoEl.readyState >= 2;
 
-      if (!isSwitchingClip && (!videoForFrame || (!videoForFrame.seeking && videoForFrame.readyState >= 2))) {
-        renderFrame(
-          previewCtx,
-          els.previewCanvas.width,
-          els.previewCanvas.height,
-          active,
-          state.currentTime,
-          videoForFrame
-        );
-      } else if (stallAccumMs >= MAX_PLAYBACK_STALL_MS || isSwitchingClip) {
-        renderFrame(previewCtx, els.previewCanvas.width, els.previewCanvas.height, active, state.currentTime, null);
-      }
-
+      // Always render smoothly: if a clip is mid-switch, hold last valid video frame underneath
+      // live overlay + focus point + captions so there is NEVER a black-frame flash!
+      drawPreviewWithHold(active, state.currentTime, activeVidValid ? playingVideoEl : null);
       updateTimelineReadout(tl);
     }
 
@@ -848,7 +950,7 @@ function duplicateClip(index) {
     id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     name: `${orig.name} (copy)`,
     url: clonedUrl,
-    cacheKey: null, // share underlying OPFS file safely; only original deletes cacheKey
+    cacheKey: null,
   });
 
   renderClipList();
@@ -870,6 +972,7 @@ function removeClip(index) {
   }
   if (!state.clips.length) {
     releaseAllPreviewVideos();
+    hasLastVideoFrame = false;
   }
   state.currentTime = 0;
   renderClipList();
@@ -879,6 +982,7 @@ function removeClip(index) {
 function clearAllClips() {
   stopPlayback();
   releaseAllPreviewVideos();
+  hasLastVideoFrame = false;
   const revoked = new Set();
   state.clips.forEach((c) => {
     if (!c.isDemo && c.url && !revoked.has(c.url)) {
@@ -915,9 +1019,6 @@ function removeFlaggedClips() {
 }
 
 // ---------- Two-Pass Import Engine (Fixes Android Photo Picker ERR_UPLOAD_FILE_CHANGED) ----------
-// Pass 1: Stream-copy picked Files into Chrome's local OPFS disk cache BEFORE opening any video
-//         decoder (so GPU/decoder memory pressure cannot evict Android's FUSE Photo Picker inodes).
-// Pass 2: Probe duration & thumbnails sequentially from the permanent local OPFS files.
 async function addVideoFiles(fileList) {
   if (isImporting) {
     showToast('Already importing clips — please wait a moment.');
@@ -944,7 +1045,6 @@ async function addVideoFiles(fileList) {
   let pickerReadErrors = 0;
 
   try {
-    // PASS 1: Fast local disk staging (zero hardware video decoders open yet!)
     for (let i = 0; i < files.length; i++) {
       const origFile = files[i];
       const clipId = `clip_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`;
@@ -982,7 +1082,6 @@ async function addVideoFiles(fileList) {
       }
     }
 
-    // PASS 2: Sequential single-decoder probe against permanent local files
     for (let i = 0; i < stagedBatch.length; i++) {
       const item = stagedBatch[i];
       showToast(`Loading clip ${i + 1} / ${stagedBatch.length}…`, 0);
@@ -1108,7 +1207,13 @@ function loadDemoClips() {
   state.currentTime = 0;
   renderClipList();
   renderCurrentPreview(false);
-  showToast('Loaded 4 animated demo clips! Try a Hypno Overlay or Meditative Audio too.');
+  showToast('Loaded 4 animated demo clips! Try the Center Focus Point or Hypno Overlays.');
+}
+
+function syncFocusUiVisibility() {
+  if (els.focusEmojiRow) {
+    els.focusEmojiRow.style.display = state.focus.mode === 'emoji' ? 'flex' : 'none';
+  }
 }
 
 // ---------- Event Listeners ----------
@@ -1131,7 +1236,7 @@ function bindEvents() {
 
   if (els.copyDiagBtn) {
     els.copyDiagBtn.addEventListener('click', async () => {
-      const header = `Build: v7 (OPFS=${isOpfsSupported()})\nUA: ${navigator.userAgent}\nClips: ${state.clips.length}\n`;
+      const header = `Build: v8 (OPFS=${isOpfsSupported()})\nUA: ${navigator.userAgent}\nClips: ${state.clips.length}\n`;
       const text = header + diagnosticEntries.join('\n');
       try {
         await navigator.clipboard.writeText(text);
@@ -1346,6 +1451,104 @@ function bindEvents() {
     renderCurrentPreview(false);
   });
 
+  // ---------- Center Focus Point Controls ----------
+  if (els.focusEnabled) {
+    els.focusEnabled.addEventListener('change', async () => {
+      state.focus.enabled = els.focusEnabled.checked;
+      if (state.focus.enabled && state.focus.mode === 'emoji') {
+        await ensureFocusEmojiLoaded(state.focus.emoji).catch(() => null);
+      }
+      renderCurrentPreview(false);
+    });
+  }
+
+  if (els.focusMode) {
+    els.focusMode.addEventListener('change', async () => {
+      state.focus.mode = els.focusMode.value;
+      syncFocusUiVisibility();
+      if (state.focus.enabled && state.focus.mode === 'emoji') {
+        await ensureFocusEmojiLoaded(state.focus.emoji).catch(() => null);
+      }
+      renderCurrentPreview(false);
+    });
+  }
+
+  const applyFocusEmoji = async (rawVal) => {
+    const picked = extractPrimaryEmoji(rawVal);
+    state.focus.emoji = picked;
+    if (els.focusEmojiInput) els.focusEmojiInput.value = picked;
+    if (els.emojiQuickBar) {
+      els.emojiQuickBar.querySelectorAll('.emoji-pill').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.emoji === picked);
+      });
+    }
+    await ensureFocusEmojiLoaded(picked).catch(() => null);
+    renderCurrentPreview(false);
+  };
+
+  if (els.focusEmojiInput) {
+    els.focusEmojiInput.addEventListener('input', () => {
+      const val = els.focusEmojiInput.value.trim();
+      if (val) applyFocusEmoji(val);
+    });
+  }
+
+  if (els.emojiQuickBar) {
+    els.emojiQuickBar.querySelectorAll('.emoji-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        // Automatically enable focus point & emoji mode if user taps an emoji pill
+        if (els.focusEnabled && !state.focus.enabled) {
+          state.focus.enabled = true;
+          els.focusEnabled.checked = true;
+        }
+        if (els.focusMode && state.focus.mode !== 'emoji') {
+          state.focus.mode = 'emoji';
+          els.focusMode.value = 'emoji';
+          syncFocusUiVisibility();
+        }
+        applyFocusEmoji(btn.dataset.emoji);
+      });
+    });
+  }
+
+  if (els.focusSize) {
+    els.focusSize.addEventListener('input', () => {
+      state.focus.size = Number(els.focusSize.value);
+      els.focusSizeVal.textContent = `${state.focus.size}px`;
+      renderCurrentPreview(false);
+    });
+  }
+
+  if (els.focusCaptionGap) {
+    els.focusCaptionGap.addEventListener('input', () => {
+      state.focus.captionGap = Number(els.focusCaptionGap.value);
+      els.focusCaptionGapVal.textContent = `${state.focus.captionGap}px`;
+      renderCurrentPreview(false);
+    });
+  }
+
+  if (els.focusPulse) {
+    els.focusPulse.addEventListener('change', () => {
+      state.focus.pulse = els.focusPulse.checked;
+      renderCurrentPreview(false);
+    });
+  }
+
+  if (els.focusGlow) {
+    els.focusGlow.addEventListener('change', () => {
+      state.focus.glow = els.focusGlow.checked;
+      renderCurrentPreview(false);
+    });
+  }
+
+  if (els.focusGlowColor) {
+    els.focusGlowColor.addEventListener('input', () => {
+      state.focus.glowColor = els.focusGlowColor.value;
+      renderCurrentPreview(false);
+    });
+  }
+
+  // ---------- Hypno Overlay Controls ----------
   els.overlayType.addEventListener('change', () => {
     state.overlay.type = els.overlayType.value;
     renderCurrentPreview(false);
@@ -1384,6 +1587,7 @@ function bindEvents() {
     renderCurrentPreview(false);
   });
 
+  // ---------- Meditative Ambient Music Controls ----------
   els.musicPreset.addEventListener('change', () => {
     state.music.preset = els.musicPreset.value;
     if (state.music.preset === 'custom' && !hasCustomAudioBuffer()) {
@@ -1489,12 +1693,15 @@ function bindEvents() {
 }
 
 async function init() {
-  // Wipe any leftover temporary OPFS files from previous browser sessions
   clearOpfsCache();
   updateCanvasSize();
   bindEvents();
+  syncFocusUiVisibility();
   renderWordChips();
   renderClipList();
+
+  // Preload default iOS emoji in background so toggling Center Focus Point is instant
+  ensureFocusEmojiLoaded(state.focus.emoji).catch(() => null);
 
   if (document.fonts && document.fonts.ready) {
     await document.fonts.ready;
