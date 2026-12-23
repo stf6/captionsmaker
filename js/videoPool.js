@@ -1,11 +1,9 @@
-// Hardware-Decoder-Safe Video Pool (v6 — Built for 60+ Clips on Android & Desktop)
-// Root-cause fix for random MEDIA_ERR_SRC_NOT_SUPPORTED failures on valid MP4 clips:
-// - NEVER call `removeAttribute('src'); load();` on a <video> element that will be reused!
-//   Chromium queues an asynchronous MEDIA_ERR_SRC_NOT_SUPPORTED event from an empty load(),
-//   which can fire AFTER the next clip's src is set and randomly kill valid clips.
-// - To switch clips on a live element, overwrite `src = nextUrl; load();` directly.
-// - To release a hardware decoder, call `discardManagedVideo(v)` which permanently removes
-//   and discards that element so its async cleanup events can never affect anything else.
+// Hardware-Decoder-Safe Video Pool (v8 — Built for 60+ Clips on Android & Desktop)
+// Fixes:
+// 1. Atomic URL switching: overwrite `src = nextUrl; load();` directly on live decoders;
+//    discard elements permanently via destroyManagedVideo() instead of reusing after empty load().
+// 2. Accurate rVFC mediaTime verification in seekVideoElement(): never resolves early on a
+//    stale pre-seek callback from a previous clip/frame, eliminating clip-switch stutter.
 
 let poolHost = null;
 
@@ -92,7 +90,6 @@ export function createManagedVideo() {
   return v;
 }
 
-// Permanently releases and discards a <video> element — NEVER reuse a discarded element!
 export function destroyManagedVideo(videoEl) {
   if (!videoEl || videoEl._discarded) return;
   videoEl._discarded = true;
@@ -219,7 +216,6 @@ export function waitForVideoData(videoEl, expectedSeq, expectedUrl, timeoutMs = 
   });
 }
 
-// Atomically switches URL on an active <video> without any empty-src load().
 export async function loadUrlIntoVideo(videoEl, url, timeoutMs = 10000) {
   if (!videoEl || videoEl._discarded || !url) throw new Error('Invalid video target');
 
@@ -290,10 +286,12 @@ export async function primeVideoDecoder(videoEl) {
   }
 }
 
+// Frame-accurate seek with mediaTime-verified requestVideoFrameCallback:
+// Prevents catching a leftover pre-seek frame from the previous clip/timestamp.
 export function seekVideoElement(
   videoEl,
   targetTime,
-  { forceWait = false, waitFrame = true, timeoutMs = 2800, postSeekWaitMs = 200 } = {}
+  { forceWait = false, waitFrame = true, timeoutMs = 2800, postSeekWaitMs = 160 } = {}
 ) {
   return new Promise((resolve) => {
     if (!videoEl || videoEl._discarded || videoEl.error || !Number.isFinite(videoEl.duration)) {
@@ -354,6 +352,29 @@ export function seekVideoElement(
       }
     };
 
+    const registerRvfc = () => {
+      if (!waitFrame || typeof videoEl.requestVideoFrameCallback !== 'function') {
+        frameReady = true;
+        return;
+      }
+      rvfcId = videoEl.requestVideoFrameCallback((_now, metadata) => {
+        rvfcId = null;
+        if (settled || videoEl._discarded || videoEl._loadSeq !== expectedSeq) {
+          finish(false);
+          return;
+        }
+        // Reject stale pre-seek callback if its mediaTime is far away from our seek target
+        const mt = metadata && Number.isFinite(metadata.mediaTime) ? metadata.mediaTime : clamped;
+        const delta = Math.abs(mt - clamped);
+        if (!seekedFired && delta > 0.12) {
+          registerRvfc();
+          return;
+        }
+        frameReady = true;
+        tryFinish();
+      });
+    };
+
     const onSeeked = () => {
       if (videoEl._discarded || videoEl._loadSeq !== expectedSeq) {
         finish(false);
@@ -382,15 +403,7 @@ export function seekVideoElement(
     videoEl.addEventListener('seeked', onSeeked, { once: true });
     videoEl.addEventListener('error', onFail, { once: true });
 
-    if (waitFrame && typeof videoEl.requestVideoFrameCallback === 'function') {
-      rvfcId = videoEl.requestVideoFrameCallback(() => {
-        rvfcId = null;
-        frameReady = true;
-        tryFinish();
-      });
-    } else {
-      frameReady = true;
-    }
+    registerRvfc();
 
     try {
       const samePos = !videoEl.seeking && Math.abs(videoEl.currentTime - clamped) < 0.002;
@@ -470,8 +483,6 @@ function captureThumbFromVideo(videoEl) {
   };
 }
 
-// Single batch probe decoder — reuses 1 element across the batch via atomic src overwrite,
-// and DISCARDS (never reuses) if reset or when the batch finishes.
 let probeVideo = null;
 
 function getProbeVideo() {
@@ -535,8 +546,7 @@ async function runProbeOn(v, url) {
 export async function probeVideoClip(url) {
   try {
     return await runProbeOn(getProbeVideo(), url);
-  } catch (err1) {
-    // Discard the potentially wedged probe decoder and retry once on a fresh element
+  } catch {
     releaseProbeVideo();
     await sleep(160);
     return await runProbeOn(getProbeVideo(), url);
@@ -617,7 +627,6 @@ export function pauseAllPreviewVideos() {
   });
 }
 
-// Permanently discards both preview slots & probe decoder so zero stale error events can linger
 export function releaseAllPreviewVideos() {
   cancelSlotJobs(0);
   cancelSlotJobs(1);
