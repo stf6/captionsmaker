@@ -30,7 +30,7 @@ export const state = {
   brushColor: DEFAULT_ACCENT,
 
   aspectRatio: '9:16',
-  previewQuality: 480, // Low-res editing default for fast, responsive playback
+  previewQuality: 480,
   exportFps: 30,
   exportQuality: 1080,
   audioMode: 'mute',
@@ -46,8 +46,19 @@ export const state = {
     dimBg: false,
   },
 
+  focus: {
+    enabled: false, // Off by default; toggle on to lock center focus + run captions below
+    mode: 'emoji', // 'emoji' | 'dot' | 'ring'
+    emoji: '🌀',
+    size: 132,
+    captionGap: 52, // Spacing below center focus point before captions begin
+    pulse: true,
+    glow: true,
+    glowColor: DEFAULT_ACCENT,
+  },
+
   overlay: {
-    type: 'none', // 'none' | 'spiral' | 'rings' | 'vortex' | 'mandala' | 'aura'
+    type: 'none',
     opacity: 32,
     speed: 1.0,
     density: 6,
@@ -57,7 +68,7 @@ export const state = {
   },
 
   music: {
-    preset: 'none', // 'none' | 'pad432' | 'theta' | 'bowls' | 'rain' | 'custom'
+    preset: 'none',
     volume: 45,
     fadeEdges: true,
     customName: '',
@@ -81,11 +92,9 @@ export function getCanvasDimensions(aspectRatio = state.aspectRatio, quality = s
   let width;
   let height;
   if (rw <= rh) {
-    // Portrait or Square: short side is width
     width = shortSide;
     height = (shortSide * rh) / rw;
   } else {
-    // Landscape or Ultrawide: short side is height
     height = shortSide;
     width = (shortSide * rw) / rh;
   }
