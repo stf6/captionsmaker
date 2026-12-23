@@ -1,5 +1,5 @@
-import { state, parseCaptionSegments } from './state.js?v=6';
-import { drawHypnoOverlay } from './overlays.js?v=6';
+import { state, parseCaptionSegments } from './state.js?v=7';
+import { drawHypnoOverlay } from './overlays.js?v=7';
 
 export function drawDemoBackground(ctx, demoStyle, sourceTime, width, height) {
   const t = sourceTime * (demoStyle.speed || 1) + (demoStyle.phase || 0);
