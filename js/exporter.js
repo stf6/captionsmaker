@@ -1,6 +1,6 @@
-import { state, buildTimeline, findTimelineEntryAt, getCanvasDimensions } from './state.js?v=6';
-import { renderFrame } from './renderer.js?v=6';
-import { renderAmbientAudioBuffer } from './audio.js?v=6';
+import { state, buildTimeline, findTimelineEntryAt, getCanvasDimensions } from './state.js?v=7';
+import { renderFrame } from './renderer.js?v=7';
+import { renderAmbientAudioBuffer } from './audio.js?v=7';
 import {
   createManagedVideo,
   destroyManagedVideo,
@@ -10,7 +10,7 @@ import {
   isVideoFrameBlank,
   releaseAllPreviewVideos,
   sleep,
-} from './videoPool.js?v=6';
+} from './videoPool.js?v=7';
 
 function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -351,7 +351,6 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false });
 
-  // Single REUSABLE export <video> element; only discarded & recreated if an error occurs
   let exportVideo = createManagedVideo();
   const frameDurationUs = Math.round(1_000_000 / fps);
   let globalFrameIdx = 0;
@@ -392,7 +391,6 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
           await loadExportClipOn(exportVideo, clip.url, entry.clipStart);
           clipReady = true;
         } catch (err1) {
-          // Discard wedged decoder and retry once on a clean new <video>
           destroyManagedVideo(exportVideo);
           await sleep(160);
           exportVideo = createManagedVideo();
