@@ -7,10 +7,17 @@ import {
   getEffectiveTrim,
   buildTimeline,
   findTimelineEntryAt,
-} from './state.js?v=6';
-import { renderFrame, drawDemoBackground } from './renderer.js?v=6';
-import { exportVideo } from './exporter.js?v=6';
-import { inspectVideoFile } from './inspector.js?v=6';
+} from './state.js?v=7';
+import { renderFrame, drawDemoBackground } from './renderer.js?v=7';
+import { exportVideo } from './exporter.js?v=7';
+import { inspectVideoFile } from './inspector.js?v=7';
+import {
+  isOpfsSupported,
+  clearOpfsCache,
+  removeOpfsFile,
+  stageFileToOpfs,
+  looksLikeAndroidPhotoPickerFile,
+} from './storage.js?v=7';
 import {
   probeVideoClip,
   releaseProbeVideo,
@@ -28,14 +35,14 @@ import {
   pauseAllPreviewVideos,
   releaseAllPreviewVideos,
   sleep,
-} from './videoPool.js?v=6';
+} from './videoPool.js?v=7';
 import {
   loadCustomAudioFile,
   hasCustomAudioBuffer,
   startLiveAmbient,
   stopLiveAmbient,
   updateLiveAmbientVolume,
-} from './audio.js?v=6';
+} from './audio.js?v=7';
 
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|ogv|3gp|avi)$/i;
 const MAX_PLAYBACK_STALL_MS = 550;
@@ -49,7 +56,10 @@ const els = {
 
   dropZone: document.getElementById('dropZone'),
   fileInput: document.getElementById('fileInput'),
+  galleryInput: document.getElementById('galleryInput'),
   browseBtn: document.getElementById('browseBtn'),
+  galleryBtn: document.getElementById('galleryBtn'),
+  opfsCacheToggle: document.getElementById('opfsCacheToggle'),
   clipCountBadge: document.getElementById('clipCountBadge'),
   clearAllClipsBtn: document.getElementById('clearAllClipsBtn'),
   clipList: document.getElementById('clipList'),
@@ -161,7 +171,7 @@ function showToast(msg, durationMs = 4500) {
 function addDiagnostic(line) {
   const ts = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
   diagnosticEntries.push(`[${ts}] ${line}`);
-  if (diagnosticEntries.length > 80) diagnosticEntries.shift();
+  if (diagnosticEntries.length > 100) diagnosticEntries.shift();
   renderDiagnostics();
 }
 
@@ -237,9 +247,8 @@ async function loadSlotSafe(slotIndex, url, targetTime, { waitFrame = true, time
   try {
     await loadUrlIntoVideo(v, url, timeoutMs);
     if (!isSlotTokenCurrent(slotIndex, token)) return null;
-  } catch (err) {
+  } catch {
     if (!isSlotTokenCurrent(slotIndex, token)) return null;
-    // Discard wedged slot decoder and retry once on a clean <video>
     v = resetPreviewSlot(slotIndex);
     const retryToken = cancelSlotJobs(slotIndex);
     await sleep(90);
@@ -601,7 +610,7 @@ function renderClipList() {
 
   if (!state.clips.length) {
     els.clipList.innerHTML =
-      '<div class="empty-state">Upload clips above (supports 60+ clips) or click <strong>Try Demo Clips</strong> to test the trim window slider and word-by-word captions.</div>';
+      '<div class="empty-state">Tap <strong>Browse Files</strong> (recommended on Android — supports 60+ clips) or click <strong>Try Demo Clips</strong>.</div>';
     return;
   }
 
@@ -839,6 +848,7 @@ function duplicateClip(index) {
     id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     name: `${orig.name} (copy)`,
     url: clonedUrl,
+    cacheKey: null, // share underlying OPFS file safely; only original deletes cacheKey
   });
 
   renderClipList();
@@ -848,10 +858,14 @@ function duplicateClip(index) {
 function removeClip(index) {
   stopPlayback();
   const [removed] = state.clips.splice(index, 1);
-  if (removed && !removed.isDemo && removed.url) {
-    const stillUsed = state.clips.some((c) => c.url === removed.url);
-    if (!stillUsed) {
-      URL.revokeObjectURL(removed.url);
+  if (removed && !removed.isDemo) {
+    if (removed.url) {
+      const stillUsed = state.clips.some((c) => c.url === removed.url);
+      if (!stillUsed) URL.revokeObjectURL(removed.url);
+    }
+    if (removed.cacheKey) {
+      const stillRef = state.clips.some((c) => c.cacheKey === removed.cacheKey);
+      if (!stillRef) removeOpfsFile(removed.cacheKey);
     }
   }
   if (!state.clips.length) {
@@ -874,9 +888,10 @@ function clearAllClips() {
   });
   state.clips = [];
   state.currentTime = 0;
+  clearOpfsCache();
   renderClipList();
   renderCurrentPreview(false);
-  showToast('Cleared all clips.');
+  showToast('Cleared all clips and local cache.');
 }
 
 function removeFlaggedClips() {
@@ -887,6 +902,7 @@ function removeFlaggedClips() {
     if (c.decodeWarning) {
       removedCount += 1;
       if (!c.isDemo && c.url) URL.revokeObjectURL(c.url);
+      if (!c.isDemo && c.cacheKey) removeOpfsFile(c.cacheKey);
     } else {
       kept.push(c);
     }
@@ -898,7 +914,10 @@ function removeFlaggedClips() {
   showToast(`Removed ${removedCount} flagged clip${removedCount === 1 ? '' : 's'}.`);
 }
 
-// ---------- Single-Decoder Sequential File Ingestion (Scales to 60+ Clips) ----------
+// ---------- Two-Pass Import Engine (Fixes Android Photo Picker ERR_UPLOAD_FILE_CHANGED) ----------
+// Pass 1: Stream-copy picked Files into Chrome's local OPFS disk cache BEFORE opening any video
+//         decoder (so GPU/decoder memory pressure cannot evict Android's FUSE Photo Picker inodes).
+// Pass 2: Probe duration & thumbnails sequentially from the permanent local OPFS files.
 async function addVideoFiles(fileList) {
   if (isImporting) {
     showToast('Already importing clips — please wait a moment.');
@@ -909,7 +928,7 @@ async function addVideoFiles(fileList) {
     (f) => (f.type && f.type.startsWith('video/')) || VIDEO_EXT_RE.test(f.name || '')
   );
   if (!files.length) {
-    showToast('Please select video files (MP4, MOV, WebM).');
+    showToast('No video files selected. Please pick MP4, MOV, or WebM files.');
     return;
   }
 
@@ -917,31 +936,82 @@ async function addVideoFiles(fileList) {
   stopPlayback();
   releaseAllPreviewVideos();
 
+  const useOpfs = isOpfsSupported() && (!els.opfsCacheToggle || els.opfsCacheToggle.checked);
+  const stagedBatch = [];
   let addedCount = 0;
   let warningCount = 0;
   let failedCount = 0;
+  let pickerReadErrors = 0;
 
   try {
+    // PASS 1: Fast local disk staging (zero hardware video decoders open yet!)
     for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      showToast(`Importing clip ${i + 1} / ${files.length}…`, 0);
-      const info = await inspectVideoFile(file);
-      const url = URL.createObjectURL(file);
+      const origFile = files[i];
+      const clipId = `clip_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`;
+      const isPhotoPicker = looksLikeAndroidPhotoPickerFile(origFile);
 
+      if (useOpfs || isPhotoPicker) {
+        showToast(`Caching locally ${i + 1} / ${files.length}…`, 0);
+        try {
+          const staged = await stageFileToOpfs(origFile, clipId);
+          stagedBatch.push({
+            id: clipId,
+            displayName: origFile.name,
+            file: staged.file,
+            cacheKey: staged.cacheKey,
+            staged: staged.staged,
+          });
+        } catch (err) {
+          failedCount += 1;
+          const isNotReadable = /NotReadableError|changed|readable/i.test(`${err?.name} ${err?.message}`);
+          if (isNotReadable) pickerReadErrors += 1;
+          addDiagnostic(
+            `FAILED reading "${origFile.name}" (${(origFile.size / 1048576).toFixed(1)}MB): ${err?.name || 'Error'} — ${err?.message || 'unreadable'}${
+              isPhotoPicker ? ' [Android Photo Picker bug: use "Browse Files" instead of Gallery]' : ''
+            }`
+          );
+        }
+      } else {
+        stagedBatch.push({
+          id: clipId,
+          displayName: origFile.name,
+          file: origFile,
+          cacheKey: null,
+          staged: false,
+        });
+      }
+    }
+
+    // PASS 2: Sequential single-decoder probe against permanent local files
+    for (let i = 0; i < stagedBatch.length; i++) {
+      const item = stagedBatch[i];
+      showToast(`Loading clip ${i + 1} / ${stagedBatch.length}…`, 0);
+
+      const info = await inspectVideoFile(item.file);
+      if (info.readError) {
+        failedCount += 1;
+        if (/NotReadableError/i.test(info.readError)) pickerReadErrors += 1;
+        if (item.cacheKey) await removeOpfsFile(item.cacheKey);
+        addDiagnostic(`FAILED reading "${item.displayName}" [${info.sizeMB}MB]: ${info.readError}`);
+        continue;
+      }
+
+      const url = URL.createObjectURL(item.file);
       try {
         const meta = await probeVideoClip(url);
         if (meta.decodeWarning) {
           warningCount += 1;
           addDiagnostic(
-            `Imported "${file.name}" [${info.codec}${info.isHdrLike ? ' HDR' : ''}, ${info.sizeMB}MB, ${meta.width}×${meta.height}] with warning: ${meta.decodeWarning}`
+            `Imported "${item.displayName}" [${info.codec}${info.isHdrLike ? ' HDR' : ''}, ${info.sizeMB}MB, ${meta.width}×${meta.height}] with warning: ${meta.decodeWarning}`
           );
         }
 
         state.clips.push({
-          id: `clip_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
-          name: file.name,
+          id: item.id,
+          name: item.displayName,
           isDemo: false,
-          file,
+          file: item.file,
+          cacheKey: item.cacheKey,
           url,
           codec: info.codec,
           isHdrLike: info.isHdrLike,
@@ -958,29 +1028,34 @@ async function addVideoFiles(fileList) {
         renderClipList();
       } catch (err) {
         URL.revokeObjectURL(url);
+        if (item.cacheKey) await removeOpfsFile(item.cacheKey);
         failedCount += 1;
         const codecNote = `${info.codec}${info.isHdrLike ? ' HDR' : ''}, ${info.sizeMB}MB, canPlay=${info.browserSupport}`;
-        addDiagnostic(`FAILED import "${file.name}" [${codecNote}]: ${err?.message || 'unsupported'}`);
+        addDiagnostic(`FAILED decode "${item.displayName}" [${codecNote}]: ${err?.message || 'unsupported'}`);
       }
     }
   } finally {
-    // Discard the single probe decoder ONCE after the whole batch finishes
     releaseProbeVideo();
-    // Clear fileInput only AFTER all files have been read so Android Photo Picker URIs stay valid
-    els.fileInput.value = '';
+    if (els.fileInput) els.fileInput.value = '';
+    if (els.galleryInput) els.galleryInput.value = '';
     isImporting = false;
   }
 
   renderClipList();
   await renderCurrentPreview(true);
 
-  if (failedCount > 0 || warningCount > 0) {
+  if (pickerReadErrors > 0) {
+    showToast(
+      `Imported ${addedCount}/${files.length} — Android Photo Picker blocked ${pickerReadErrors} file(s). Use "Browse Files" instead of Gallery!`,
+      7500
+    );
+  } else if (failedCount > 0 || warningCount > 0) {
     showToast(
       `Imported ${addedCount}/${files.length} clips (${failedCount} failed, ${warningCount} flagged — see Diagnostics).`,
       6500
     );
   } else {
-    showToast(`Imported all ${addedCount} clip${addedCount === 1 ? '' : 's'}!`);
+    showToast(`Imported & cached all ${addedCount} clip${addedCount === 1 ? '' : 's'}!`);
   }
 }
 
@@ -1043,13 +1118,20 @@ function bindEvents() {
     if (e.target.files?.length) addVideoFiles(e.target.files);
   });
 
+  if (els.galleryBtn && els.galleryInput) {
+    els.galleryBtn.addEventListener('click', () => els.galleryInput.click());
+    els.galleryInput.addEventListener('change', (e) => {
+      if (e.target.files?.length) addVideoFiles(e.target.files);
+    });
+  }
+
   if (els.clearAllClipsBtn) {
     els.clearAllClipsBtn.addEventListener('click', clearAllClips);
   }
 
   if (els.copyDiagBtn) {
     els.copyDiagBtn.addEventListener('click', async () => {
-      const header = `Build: v6\nUA: ${navigator.userAgent}\nClips: ${state.clips.length}\n`;
+      const header = `Build: v7 (OPFS=${isOpfsSupported()})\nUA: ${navigator.userAgent}\nClips: ${state.clips.length}\n`;
       const text = header + diagnosticEntries.join('\n');
       try {
         await navigator.clipboard.writeText(text);
@@ -1407,6 +1489,8 @@ function bindEvents() {
 }
 
 async function init() {
+  // Wipe any leftover temporary OPFS files from previous browser sessions
+  clearOpfsCache();
   updateCanvasSize();
   bindEvents();
   renderWordChips();
