@@ -94,6 +94,18 @@
         </div>
       </div>
 
+      <details id="diagBox" class="diag-box hidden" open>
+        <summary id="diagSummary">Diagnostics</summary>
+        <div class="diag-body">
+          <div class="diag-actions">
+            <button type="button" id="copyDiagBtn" class="btn btn-xs btn-secondary">Copy Report</button>
+            <button type="button" id="removeFlaggedBtn" class="btn btn-xs btn-ghost" disabled>Remove Flagged</button>
+            <button type="button" id="clearDiagBtn" class="btn btn-xs btn-ghost">Clear</button>
+          </div>
+          <pre id="diagLog" class="diag-log"></pre>
+        </div>
+      </details>
+
       <div id="clipList" class="clip-list">
         <div class="empty-state">
           Upload clips above (supports 60+ clips) or click <strong>Try Demo Clips</strong> to test the trim window slider and word-by-word captions.
