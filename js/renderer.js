@@ -1,4 +1,5 @@
 import { state, parseCaptionSegments } from './state.js';
+import { drawHypnoOverlay } from './overlays.js';
 
 export function drawDemoBackground(ctx, demoStyle, sourceTime, width, height) {
   const t = sourceTime * (demoStyle.speed || 1) + (demoStyle.phase || 0);
@@ -14,7 +15,6 @@ export function drawDemoBackground(ctx, demoStyle, sourceTime, width, height) {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
 
-  // Soft warm bokeh orbs for realistic motion feel
   const orbs = demoStyle.orbs || 5;
   for (let i = 0; i < orbs; i++) {
     const angle = t * (0.5 + i * 0.17) + i * 1.9;
@@ -35,7 +35,7 @@ export function drawDemoBackground(ctx, demoStyle, sourceTime, width, height) {
 export function drawVideoCover(ctx, videoEl, width, height) {
   const vw = videoEl.videoWidth;
   const vh = videoEl.videoHeight;
-  if (!vw || !vh) {
+  if (!vw || !vh || videoEl.readyState < 2) {
     ctx.fillStyle = '#0e0e14';
     ctx.fillRect(0, 0, width, height);
     return;
@@ -50,11 +50,9 @@ export function drawVideoCover(ctx, videoEl, width, height) {
   let sh = vh;
 
   if (videoRatio > targetRatio) {
-    // Video wider than canvas: crop left/right
     sw = vh * targetRatio;
     sx = (vw - sw) / 2;
   } else {
-    // Video taller than canvas: crop top/bottom
     sh = vw / targetRatio;
     sy = (vh - sh) / 2;
   }
@@ -117,7 +115,7 @@ export function drawCaptionWords(ctx, words, width, height, localTime = 0) {
 
   const style = state.style;
   const scaleFactor = Math.min(width, height) / 1080;
-  const fontSize = Math.round(style.fontSize * scaleFactor);
+  const fontSize = Math.max(12, Math.round(style.fontSize * scaleFactor));
   const spacing = style.letterSpacing * scaleFactor;
 
   ctx.save();
@@ -127,7 +125,6 @@ export function drawCaptionWords(ctx, words, width, height, localTime = 0) {
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
 
-  // Auto-shrink slightly if a single very long word exceeds safe frame margins
   const maxLineWidth = width * 0.86;
   const longestWordW = Math.max(...words.map((w) => measureTextSpaced(ctx, w.display, spacing)));
   let fitScale = 1;
@@ -135,7 +132,6 @@ export function drawCaptionWords(ctx, words, width, height, localTime = 0) {
     fitScale = maxLineWidth / longestWordW;
   }
 
-  // Optional subtle pop-in animation over first 130ms
   let popScale = 1;
   if (style.popAnim) {
     const p = Math.min(1, Math.max(0, localTime / 0.13));
@@ -160,9 +156,9 @@ export function drawCaptionWords(ctx, words, width, height, localTime = 0) {
   const shadowAlpha = (style.shadowStrength / 100) * 0.65;
   if (shadowAlpha > 0) {
     ctx.shadowColor = `rgba(0, 0, 0, ${shadowAlpha.toFixed(3)})`;
-    ctx.shadowBlur = Math.round(18 * scaleFactor);
+    ctx.shadowBlur = Math.max(2, Math.round(18 * scaleFactor));
     ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = Math.round(4 * scaleFactor);
+    ctx.shadowOffsetY = Math.max(1, Math.round(4 * scaleFactor));
   } else {
     ctx.shadowColor = 'transparent';
     ctx.shadowBlur = 0;
@@ -183,11 +179,10 @@ export function drawCaptionWords(ctx, words, width, height, localTime = 0) {
   ctx.restore();
 }
 
-export function renderFrame(ctx, width, height, activeItem) {
+export function renderFrame(ctx, width, height, activeItem, fallbackTime = 0) {
   ctx.clearRect(0, 0, width, height);
 
   if (!activeItem) {
-    // Placeholder warm studio backdrop so user can preview font & colors immediately
     drawDemoBackground(
       ctx,
       {
@@ -199,7 +194,7 @@ export function renderFrame(ctx, width, height, activeItem) {
         phase: 0.4,
         orbs: 4,
       },
-      0,
+      fallbackTime,
       width,
       height
     );
@@ -209,13 +204,15 @@ export function renderFrame(ctx, width, height, activeItem) {
       ctx.fillRect(0, 0, width, height);
     }
 
+    drawHypnoOverlay(ctx, width, height, fallbackTime, state.overlay);
+
     const { segments } = parseCaptionSegments();
     const previewWords = segments[0]?.words || [];
     drawCaptionWords(ctx, previewWords, width, height, 0.5);
     return;
   }
 
-  const { entry, localTime } = activeItem;
+  const { entry, localTime, globalTime } = activeItem;
   const sourceTime = entry.clipStart + localTime;
 
   if (entry.clip.isDemo) {
@@ -228,6 +225,9 @@ export function renderFrame(ctx, width, height, activeItem) {
     ctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
     ctx.fillRect(0, 0, width, height);
   }
+
+  // Continuous hypnotic overlay sits behind captions so text remains sharp
+  drawHypnoOverlay(ctx, width, height, globalTime ?? sourceTime, state.overlay);
 
   drawCaptionWords(ctx, entry.words, width, height, localTime);
 }
