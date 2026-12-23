@@ -7,14 +7,14 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600&family=DM+Serif+Display:ital@0;1&family=Inter:wght@400;500;600;700&family=Libre+Baskerville:ital,wght@0,400;0,700;1,400&family=Playfair+Display:ital,wght@0,500;0,700;1,500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=7" />
+  <link rel="stylesheet" href="styles.css?v=8" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-logo">CM</span>
       <div>
-        <h1>CaptionsMaker <span class="badge">v7</span></h1>
+        <h1>CaptionsMaker <span class="badge">v8</span></h1>
         <p class="subtitle">100% browser-based multi-clip caption editor</p>
       </div>
     </div>
@@ -65,8 +65,7 @@
       </div>
 
       <div id="dropZone" class="drop-zone">
-        <!-- Primary input intentionally omits accept="video/*" so Android Chrome opens Files (DocumentsUI)
-             instead of the buggy Android Photo Picker (Chromium Issue 586133901) -->
+        <!-- Primary input omits accept="video/*" so Android Chrome opens Files (DocumentsUI) -->
         <input id="fileInput" type="file" multiple hidden />
         <input id="galleryInput" type="file" accept="video/*" multiple hidden />
         <div class="drop-zone-inner">
@@ -186,7 +185,7 @@
       </div>
     </section>
 
-    <!-- Right Column: Captions, Typography, Hypno Overlays & Ambient Music -->
+    <!-- Right Column: Captions, Focus Point, Typography, Hypno Overlays & Ambient Music -->
     <section class="panel caption-panel">
       <div class="panel-header">
         <h2>2. Captions, FX &amp; Audio</h2>
@@ -252,6 +251,77 @@
 
           <div id="wordChips" class="word-chips"></div>
         </div>
+
+        <!-- Center Focus Point Section (Captions automatically run below when toggled ON) -->
+        <details class="accordion-card" open>
+          <summary>Center Focus Point (iOS Emoji)</summary>
+          <div class="accordion-body">
+            <div class="card-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="focusEnabled" />
+                <span><strong>Enable Center Focus</strong> (captions run below)</span>
+              </label>
+            </div>
+
+            <div class="style-grid">
+              <div class="field-group compact">
+                <label for="focusMode">Focus Style</label>
+                <select id="focusMode">
+                  <option value="emoji" selected>iOS Style Emoji</option>
+                  <option value="dot">Glowing Focus Dot</option>
+                  <option value="ring">Concentric Ring</option>
+                </select>
+              </div>
+
+              <div class="field-group compact">
+                <label for="focusEmojiInput">Custom Emoji</label>
+                <input type="text" id="focusEmojiInput" class="emoji-text-input" value="🌀" maxlength="12" placeholder="Paste emoji" />
+              </div>
+            </div>
+
+            <div id="focusEmojiRow" class="emoji-picker-wrap">
+              <div id="emojiQuickBar" class="emoji-quick-bar">
+                <button type="button" class="emoji-pill active" data-emoji="🌀" title="Spiral">🌀</button>
+                <button type="button" class="emoji-pill" data-emoji="✨" title="Sparkles">✨</button>
+                <button type="button" class="emoji-pill" data-emoji="💖" title="Sparkling Heart">💖</button>
+                <button type="button" class="emoji-pill" data-emoji="💗" title="Growing Heart">💗</button>
+                <button type="button" class="emoji-pill" data-emoji="🌸" title="Cherry Blossom">🌸</button>
+                <button type="button" class="emoji-pill" data-emoji="👁️" title="Eye">👁️</button>
+                <button type="button" class="emoji-pill" data-emoji="🔮" title="Crystal Ball">🔮</button>
+                <button type="button" class="emoji-pill" data-emoji="💫" title="Dizzy">💫</button>
+                <button type="button" class="emoji-pill" data-emoji="🦋" title="Butterfly">🦋</button>
+                <button type="button" class="emoji-pill" data-emoji="🌙" title="Crescent Moon">🌙</button>
+                <button type="button" class="emoji-pill" data-emoji="💎" title="Gem">💎</button>
+                <button type="button" class="emoji-pill" data-emoji="🫧" title="Bubbles">🫧</button>
+              </div>
+            </div>
+
+            <div class="slider-row">
+              <label for="focusSize">Focus Size <span id="focusSizeVal">132px</span></label>
+              <input type="range" id="focusSize" min="48" max="240" step="2" value="132" />
+            </div>
+
+            <div class="slider-row">
+              <label for="focusCaptionGap">Caption Gap Below <span id="focusCaptionGapVal">52px</span></label>
+              <input type="range" id="focusCaptionGap" min="12" max="200" step="2" value="52" />
+            </div>
+
+            <div class="card-row small-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="focusPulse" checked />
+                <span>Gentle pulse</span>
+              </label>
+              <label class="toggle-label">
+                <input type="checkbox" id="focusGlow" checked />
+                <span>Soft glow</span>
+              </label>
+              <label class="color-inline-label">
+                <span>Glow</span>
+                <input type="color" id="focusGlowColor" value="#F47AD4" />
+              </label>
+            </div>
+          </div>
+        </details>
 
         <!-- Collapsible Typography Section -->
         <details class="accordion-card" open>
@@ -413,6 +483,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script type="module" src="js/app.js?v=7"></script>
+  <script type="module" src="js/app.js?v=8"></script>
 </body>
 </html>
