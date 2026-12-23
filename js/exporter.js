@@ -3,10 +3,12 @@ import { renderFrame } from './renderer.js';
 import { renderAmbientAudioBuffer } from './audio.js';
 import {
   createManagedVideo,
+  releaseVideo,
   destroyManagedVideo,
   loadUrlIntoVideo,
   primeVideoDecoder,
   seekVideoElement,
+  isVideoFrameBlank,
   releaseAllPreviewVideos,
   sleep,
 } from './videoPool.js';
@@ -51,7 +53,6 @@ async function pickSupportedAvcConfig(width, height, fps, bitrate) {
     'avc1.42001f', // Baseline Level 3.1 (720p)
   ];
 
-  // Try default/hardware first, then software H.264 so Android portrait 1080x1920 never fails
   const accelModes = ['no-preference', 'prefer-software'];
 
   for (const hardwareAcceleration of accelModes) {
@@ -161,9 +162,7 @@ async function encodeAudioBufferToMuxer(audioBuffer, audioCfg, muxer, onProgress
   audioEncoder.close();
 }
 
-// Conservative EBML WebM Duration Patcher:
-// Chrome's MediaRecorder writes WebM without a Duration element, making Google Photos show 0:00.
-// This patches/inserts the 8-byte float64 Duration inside the Info (0x1549A966) element.
+// Conservative EBML WebM Duration Patcher (fixes 0:00 in Google Photos if MediaRecorder runs)
 function readEbmlVint(bytes, pos, maskFirstBit = true) {
   if (pos >= bytes.length) return null;
   const first = bytes[pos];
@@ -197,7 +196,6 @@ function encodeEbmlSize8(size) {
 function patchWebmDuration(inputBytes, durationMs) {
   try {
     if (!inputBytes || !(durationMs > 0)) return inputBytes;
-    // Search first 16KB for Info element ID: 0x15 0x49 0xA9 0x66
     const searchLimit = Math.min(inputBytes.length - 16, 16384);
     let infoIdPos = -1;
     for (let i = 0; i < searchLimit; i++) {
@@ -221,8 +219,7 @@ function patchWebmDuration(inputBytes, durationMs) {
     const infoBodyEnd = infoBodyStart + infoSizeVint.value;
     if (infoBodyEnd > inputBytes.length) return inputBytes;
 
-    // Scan children of Info for TimestampScale (0x2AD7B1) and existing Duration (0x4489)
-    let timestampScaleNs = 1_000_000; // WebM default: 1ms per tick
+    let timestampScaleNs = 1_000_000;
     let existingDurBodyPos = -1;
     let existingDurBodyLen = 0;
 
@@ -250,7 +247,6 @@ function patchWebmDuration(inputBytes, durationMs) {
 
     const durationInTicks = (durationMs * 1_000_000) / timestampScaleNs;
 
-    // Case 1: Duration already present — patch in place
     if (existingDurBodyPos >= 0 && (existingDurBodyLen === 4 || existingDurBodyLen === 8)) {
       const copy = new Uint8Array(inputBytes);
       const dv = new DataView(copy.buffer, copy.byteOffset, copy.byteLength);
@@ -259,8 +255,6 @@ function patchWebmDuration(inputBytes, durationMs) {
       return copy;
     }
 
-    // Case 2: No Duration inside Info — append 11-byte float64 Duration element
-    // 0x44 0x89 (ID) + 0x88 (size 8) + 8-byte IEEE754 float64
     const durElem = new Uint8Array(11);
     durElem[0] = 0x44;
     durElem[1] = 0x89;
@@ -273,19 +267,14 @@ function patchWebmDuration(inputBytes, durationMs) {
 
     const out = new Uint8Array(inputBytes.length + sizeDelta);
     let cursor = 0;
-    // Everything up to Info size field
     out.set(inputBytes.subarray(0, infoSizePos), cursor);
     cursor += infoSizePos;
-    // New 8-byte Info size
     out.set(newInfoSizeBytes, cursor);
     cursor += newInfoSizeBytes.length;
-    // Existing Info body
     out.set(inputBytes.subarray(infoBodyStart, infoBodyEnd), cursor);
     cursor += infoSizeVint.value;
-    // New Duration element
     out.set(durElem, cursor);
     cursor += durElem.length;
-    // Rest of file (Tracks, Clusters, etc.)
     out.set(inputBytes.subarray(infoBodyEnd), cursor);
 
     return out;
@@ -309,7 +298,6 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
   let audioCfg = null;
   let ambientBuffer = null;
 
-  // Compute exact integer frame counts per clip segment to eliminate boundary drift
   const entryPlans = timeline.entries.map((entry) => ({
     entry,
     frameCount: Math.max(1, Math.round(entry.duration * fps)),
@@ -367,73 +355,58 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false });
 
-  // Fresh <video> per clip switch so Android MediaCodec never carries stale surfaces or fails mid-export
-  let currentExportVideo = null;
-  let currentLoadedUrl = '';
+  // Single REUSABLE export <video> element — never creates 60 elements on Android
+  const exportVideo = createManagedVideo();
   const frameDurationUs = Math.round(1_000_000 / fps);
   let globalFrameIdx = 0;
+  const failedClips = [];
 
-  const swapExportDecoder = async (clipUrl, clipStart) => {
-    if (currentExportVideo && currentLoadedUrl === clipUrl && currentExportVideo.readyState >= 2) {
-      await seekVideoElement(currentExportVideo, clipStart, {
+  const loadExportClip = async (clipUrl, clipStart) => {
+    await loadUrlIntoVideo(exportVideo, clipUrl, 12000);
+    await seekVideoElement(exportVideo, clipStart, {
+      forceWait: true,
+      waitFrame: true,
+      timeoutMs: 3200,
+      postSeekWaitMs: 520,
+    });
+
+    // If first frame decoded black on mobile GPU, prime decoder once and re-seek to clipStart
+    if (isVideoFrameBlank(exportVideo)) {
+      await primeVideoDecoder(exportVideo);
+      await seekVideoElement(exportVideo, clipStart, {
         forceWait: true,
         waitFrame: true,
-        timeoutMs: 3000,
+        timeoutMs: 3200,
+        postSeekWaitMs: 520,
       });
-      return currentExportVideo;
     }
-
-    if (currentExportVideo) {
-      destroyManagedVideo(currentExportVideo);
-      currentExportVideo = null;
-      currentLoadedUrl = '';
-      // Give Android MediaCodec a brief window to release the previous hardware surface
-      await sleep(45);
-    }
-
-    const attemptLoad = async () => {
-      const v = createManagedVideo();
-      try {
-        await loadUrlIntoVideo(v, clipUrl, 12000);
-        await primeVideoDecoder(v);
-        await seekVideoElement(v, clipStart, {
-          forceWait: true,
-          waitFrame: true,
-          timeoutMs: 3000,
-        });
-        return v;
-      } catch (err) {
-        destroyManagedVideo(v);
-        throw err;
-      }
-    };
-
-    try {
-      currentExportVideo = await attemptLoad();
-    } catch {
-      await sleep(180);
-      currentExportVideo = await attemptLoad();
-    }
-    currentLoadedUrl = clipUrl;
-    return currentExportVideo;
   };
 
   try {
     for (let pIdx = 0; pIdx < entryPlans.length; pIdx++) {
       const { entry, frameCount } = entryPlans[pIdx];
       const clip = entry.clip;
-      let videoReadyForClip = null;
+      let clipReady = clip.isDemo;
 
       if (!clip.isDemo && clip.url) {
         onProgress(
           0.05 + 0.85 * (globalFrameIdx / totalFrames),
-          `Opening clip ${pIdx + 1}/${entryPlans.length}…`
+          `Loading clip ${pIdx + 1}/${entryPlans.length} (${clip.name})…`
         );
         try {
-          videoReadyForClip = await swapExportDecoder(clip.url, entry.clipStart);
+          await loadExportClip(clip.url, entry.clipStart);
+          clipReady = true;
         } catch {
-          // If a single corrupted/unsupported clip fails to decode, keep exporting remaining clips cleanly
-          videoReadyForClip = null;
+          // Retry once after clean reset + MediaCodec cooldown
+          releaseVideo(exportVideo);
+          await sleep(160);
+          try {
+            await loadExportClip(clip.url, entry.clipStart);
+            clipReady = true;
+          } catch {
+            clipReady = false;
+            failedClips.push(clip.name);
+          }
         }
       }
 
@@ -450,8 +423,8 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
         const localTime = f / fps;
         const globalTime = globalFrameIdx / fps;
 
-        if (!clip.isDemo && videoReadyForClip) {
-          const maxSrc = Math.max(0, (videoReadyForClip.duration || clip.duration) - 0.04);
+        if (!clip.isDemo && clipReady) {
+          const maxSrc = Math.max(0, (exportVideo.duration || clip.duration) - 0.04);
           let targetSrcTime = Math.min(entry.clipStart + localTime, maxSrc);
           if (lastRequestedSrcTime >= 0 && targetSrcTime < lastRequestedSrcTime) {
             targetSrcTime = lastRequestedSrcTime;
@@ -459,10 +432,11 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
           lastRequestedSrcTime = targetSrcTime;
 
           if (f > 0) {
-            await seekVideoElement(videoReadyForClip, targetSrcTime, {
+            await seekVideoElement(exportVideo, targetSrcTime, {
               forceWait: false,
               waitFrame: true,
-              timeoutMs: 2500,
+              timeoutMs: 2800,
+              postSeekWaitMs: 220,
             });
           }
         }
@@ -473,7 +447,7 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
           height,
           { entry, localTime, globalTime },
           globalTime,
-          clip.isDemo ? null : videoReadyForClip
+          !clip.isDemo && clipReady ? exportVideo : null
         );
 
         const frame = new VideoFrame(canvas, {
@@ -481,7 +455,6 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
           duration: frameDurationUs,
         });
 
-        // Clean keyframe on every clip cut (f === 0) and every 2 seconds
         const keyFrame = f === 0 || globalFrameIdx % (fps * 2) === 0;
         encoder.encode(frame, { keyFrame });
         frame.close();
@@ -516,11 +489,14 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
     const blob = new Blob([target.buffer], { type: 'video/mp4' });
     triggerDownload(blob, `captionsmaker-${Date.now()}.mp4`);
     onProgress(1, 'Done!');
+
+    const failNote =
+      failedClips.length > 0 ? ` (${failedClips.length} clip failed decode: ${failedClips.slice(0, 2).join(', ')})` : '';
     return {
       format:
         ambientBuffer && audioCfg
-          ? `MP4 (${formatDurationLabel(exactTotalDuration)}, H.264 + ${audioCfg.muxerCodec.toUpperCase()})`
-          : `MP4 (${formatDurationLabel(exactTotalDuration)}, H.264)`,
+          ? `MP4 (${formatDurationLabel(exactTotalDuration)}, H.264 + ${audioCfg.muxerCodec.toUpperCase()})${failNote}`
+          : `MP4 (${formatDurationLabel(exactTotalDuration)}, H.264)${failNote}`,
     };
   } catch (err) {
     try {
@@ -530,16 +506,11 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
     }
     throw err;
   } finally {
-    if (currentExportVideo) {
-      destroyManagedVideo(currentExportVideo);
-      currentExportVideo = null;
-    }
+    destroyManagedVideo(exportVideo);
   }
 }
 
 function pickRecorderMimeType() {
-  // Prefer WebM in MediaRecorder fallback so our EBML duration patcher writes the real duration
-  // (Chrome's MediaRecorder video/mp4 writes fragmented MP4 with duration 0:00 in Google Photos).
   const candidates = [
     'video/webm;codecs=vp9,opus',
     'video/webm;codecs=vp8,opus',
@@ -633,9 +604,8 @@ async function exportWithMediaRecorder({
   try {
     const first = timeline.entries[0];
     if (first && !first.clip.isDemo) {
-      await loadUrlIntoVideo(slots[0], first.clip.url, 10000);
-      await primeVideoDecoder(slots[0]);
-      await seekVideoElement(slots[0], first.clipStart, { forceWait: true, waitFrame: true });
+      await loadUrlIntoVideo(slots[0], first.clip.url, 10000).catch(() => {});
+      await seekVideoElement(slots[0], first.clipStart, { forceWait: true, waitFrame: true }).catch(() => {});
     }
     const second = timeline.entries[1];
     if (second && !second.clip.isDemo) {
@@ -772,9 +742,8 @@ export async function exportVideo({ onProgress, signal }) {
     await document.fonts.ready;
   }
 
-  // Free ALL preview decoders before export so the device gives 100% decoder priority to export
   releaseAllPreviewVideos();
-  await sleep(60);
+  await sleep(80);
 
   const { width, height } = getCanvasDimensions(state.aspectRatio, state.exportQuality);
   const fps = Number(state.exportFps) || 30;
