@@ -8,6 +8,7 @@
   --pink: #f47ad4;
   --pink-hover: #ff92e2;
   --danger: #ff5c77;
+  --warn: #ffb347;
   --radius: 12px;
 }
 
@@ -108,7 +109,7 @@ body {
 }
 
 .btn:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
@@ -137,7 +138,7 @@ body {
   border: 1px solid var(--border);
 }
 
-.btn-ghost:hover {
+.btn-ghost:hover:not(:disabled) {
   color: var(--text);
   border-color: #46465c;
 }
@@ -359,6 +360,10 @@ input[type='range'] {
   box-shadow: 0 0 0 1px rgba(244, 122, 212, 0.35);
 }
 
+.clip-card.clip-warning {
+  border-color: rgba(255, 179, 71, 0.55);
+}
+
 .clip-top {
   display: flex;
   gap: 10px;
@@ -395,9 +400,16 @@ input[type='range'] {
   text-overflow: ellipsis;
 }
 
+.clip-tags-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+
 .clip-caption-tag {
   display: inline-block;
-  margin-top: 4px;
   font-size: 11px;
   color: var(--pink);
   background: rgba(244, 122, 212, 0.12);
@@ -407,6 +419,17 @@ input[type='range'] {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.clip-warn-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--warn);
+  background: rgba(255, 179, 71, 0.14);
+  border: 1px solid rgba(255, 179, 71, 0.35);
+  padding: 2px 6px;
+  border-radius: 5px;
 }
 
 .clip-actions {
@@ -779,7 +802,7 @@ input[type='range'] {
   opacity: 0.7;
 }
 
-/* Accordion Sections (Typography, Hypno Overlays, Ambient Music) */
+/* Accordion Sections */
 .accordion-card {
   background: var(--panel-2);
   border: 1px solid var(--border);
@@ -879,6 +902,7 @@ input[type='range'] {
   font-size: 13px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
   z-index: 100;
+  max-width: min(440px, calc(100vw - 32px));
 }
 
 .toast.hidden {
