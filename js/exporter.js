@@ -3,7 +3,6 @@ import { renderFrame } from './renderer.js';
 import { renderAmbientAudioBuffer } from './audio.js';
 import {
   createManagedVideo,
-  releaseVideo,
   destroyManagedVideo,
   loadUrlIntoVideo,
   primeVideoDecoder,
@@ -43,14 +42,14 @@ async function loadMp4Muxer() {
 
 async function pickSupportedAvcConfig(width, height, fps, bitrate) {
   const codecs = [
-    'avc1.64002a', // High Level 4.2 (1080p60 / 1080x1920)
-    'avc1.640029', // High Level 4.1
-    'avc1.640028', // High Level 4.0
-    'avc1.640032', // High Level 5.0
-    'avc1.4d002a', // Main Level 4.2
-    'avc1.4d0028', // Main Level 4.0
-    'avc1.42e02a', // Constrained Baseline Level 4.2
-    'avc1.42001f', // Baseline Level 3.1 (720p)
+    'avc1.64002a',
+    'avc1.640029',
+    'avc1.640028',
+    'avc1.640032',
+    'avc1.4d002a',
+    'avc1.4d0028',
+    'avc1.42e02a',
+    'avc1.42001f',
   ];
 
   const accelModes = ['no-preference', 'prefer-software'];
@@ -68,9 +67,7 @@ async function pickSupportedAvcConfig(width, height, fps, bitrate) {
       };
       try {
         const check = await VideoEncoder.isConfigSupported(cfg);
-        if (check.supported) {
-          return cfg;
-        }
+        if (check.supported) return cfg;
       } catch {
         // try next
       }
@@ -162,7 +159,6 @@ async function encodeAudioBufferToMuxer(audioBuffer, audioCfg, muxer, onProgress
   audioEncoder.close();
 }
 
-// Conservative EBML WebM Duration Patcher (fixes 0:00 in Google Photos if MediaRecorder runs)
 function readEbmlVint(bytes, pos, maskFirstBit = true) {
   if (pos >= bytes.length) return null;
   const first = bytes[pos];
@@ -283,7 +279,7 @@ function patchWebmDuration(inputBytes, durationMs) {
   }
 }
 
-async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, onProgress, signal }) {
+async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, onProgress, onDiagnostic, signal }) {
   if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
     throw new Error('WebCodecs VideoEncoder unavailable in this browser');
   }
@@ -355,7 +351,7 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false });
 
-  // Single REUSABLE export <video> element — never creates 60 elements on Android
+  // Single REUSABLE export <video> element with atomic src switching
   const exportVideo = createManagedVideo();
   const frameDurationUs = Math.round(1_000_000 / fps);
   let globalFrameIdx = 0;
@@ -370,7 +366,6 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
       postSeekWaitMs: 520,
     });
 
-    // If first frame decoded black on mobile GPU, prime decoder once and re-seek to clipStart
     if (isVideoFrameBlank(exportVideo)) {
       await primeVideoDecoder(exportVideo);
       await seekVideoElement(exportVideo, clipStart, {
@@ -396,16 +391,21 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
         try {
           await loadExportClip(clip.url, entry.clipStart);
           clipReady = true;
-        } catch {
-          // Retry once after clean reset + MediaCodec cooldown
-          releaseVideo(exportVideo);
+        } catch (err1) {
+          // Retry once cleanly with atomic overwrite (no empty load() error storm)
           await sleep(160);
           try {
+            exportVideo.dataset.clipUrl = '';
             await loadExportClip(clip.url, entry.clipStart);
             clipReady = true;
-          } catch {
+          } catch (err2) {
             clipReady = false;
             failedClips.push(clip.name);
+            if (onDiagnostic) {
+              onDiagnostic(
+                `Export failed on "${clip.name}" [${clip.codec || 'Unknown'}]: ${err2?.message || err1?.message || 'decode error'}`
+              );
+            }
           }
         }
       }
@@ -491,7 +491,7 @@ async function exportWithWebCodecs({ width, height, fps, timeline, wantAmbient, 
     onProgress(1, 'Done!');
 
     const failNote =
-      failedClips.length > 0 ? ` (${failedClips.length} clip failed decode: ${failedClips.slice(0, 2).join(', ')})` : '';
+      failedClips.length > 0 ? ` (${failedClips.length} failed decode — see Diagnostics)` : '';
     return {
       format:
         ambientBuffer && audioCfg
@@ -732,7 +732,7 @@ async function exportWithMediaRecorder({
   }
 }
 
-export async function exportVideo({ onProgress, signal }) {
+export async function exportVideo({ onProgress, onDiagnostic, signal }) {
   const timeline = buildTimeline();
   if (!timeline.entries.length) {
     throw new Error('Add at least one video clip (or click Try Demo Clips) before exporting.');
@@ -760,12 +760,13 @@ export async function exportVideo({ onProgress, signal }) {
         timeline,
         wantAmbient,
         onProgress,
+        onDiagnostic,
         signal,
       });
     } catch (err) {
       if (signal.aborted) throw err;
       fallbackReason = err?.message || 'WebCodecs fallback';
-      console.warn('[CaptionsMaker] WebCodecs fallback:', err);
+      if (onDiagnostic) onDiagnostic(`WebCodecs fallback -> MediaRecorder: ${fallbackReason}`);
       onProgress(0.02, `Fallback (${fallbackReason})…`);
     }
   }
