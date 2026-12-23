@@ -24,8 +24,22 @@
         <label for="aspectRatio">Format</label>
         <select id="aspectRatio">
           <option value="9:16" selected>9:16 Reels / TikTok</option>
+          <option value="4:5">4:5 IG Portrait</option>
+          <option value="3:4">3:4 Editorial</option>
           <option value="1:1">1:1 Square</option>
-          <option value="16:9">16:9 Landscape</option>
+          <option value="4:3">4:3 Classic</option>
+          <option value="16:9">16:9 YouTube</option>
+          <option value="21:9">21:9 Cinema</option>
+        </select>
+      </div>
+
+      <div class="control-pill" title="Lower preview resolution keeps editing fast & smooth without affecting export quality">
+        <label for="previewQuality">Edit Proxy</label>
+        <select id="previewQuality">
+          <option value="360">360p Ultra Fast</option>
+          <option value="480" selected>480p Fast</option>
+          <option value="720">720p Crisp</option>
+          <option value="1080">1080p Full</option>
         </select>
       </div>
 
@@ -88,11 +102,14 @@
     <section class="panel preview-panel">
       <div class="panel-header">
         <h2>Preview</h2>
-        <span id="totalDurationBadge" class="badge">0.0s total</span>
+        <div class="badge-group">
+          <span id="previewResBadge" class="badge">Edit: 480×854</span>
+          <span id="totalDurationBadge" class="badge">0.0s total</span>
+        </div>
       </div>
 
       <div class="stage-wrap">
-        <canvas id="previewCanvas" width="1080" height="1920"></canvas>
+        <canvas id="previewCanvas" width="480" height="854"></canvas>
         <div id="exportOverlay" class="export-overlay hidden">
           <div class="export-modal">
             <h3 id="exportStatusTitle">Rendering Video…</h3>
@@ -124,146 +141,244 @@
           </select>
         </div>
         <div class="option-group">
-          <label for="exportQuality">Resolution</label>
+          <label for="exportQuality">Export</label>
           <select id="exportQuality">
             <option value="1080" selected>1080p HD</option>
             <option value="720">720p Fast</option>
+            <option value="480">480p Draft</option>
           </select>
         </div>
         <div class="option-group">
-          <label for="audioMode">Audio</label>
+          <label for="audioMode">Clip Audio</label>
           <select id="audioMode">
-            <option value="mute" selected>Muted (Reels/TikTok ready)</option>
-            <option value="keep">Keep Clip Audio (Recorder)</option>
+            <option value="mute" selected>Muted (Sharp MP4)</option>
+            <option value="keep">Keep Clip Audio</option>
           </select>
         </div>
       </div>
     </section>
 
-    <!-- Right Column: Caption Text, Per-Word Colors & Typography -->
+    <!-- Right Column: Captions, Typography, Hypno Overlays & Ambient Music -->
     <section class="panel caption-panel">
       <div class="panel-header">
-        <h2>2. Captions &amp; Style</h2>
+        <h2>2. Captions, FX &amp; Audio</h2>
         <span id="segmentCountBadge" class="badge">0 segments</span>
       </div>
 
-      <div class="field-group">
-        <label for="captionInput">Paste full caption text</label>
-        <textarea id="captionInput" rows="4" placeholder="Paste your entire caption here...">Stop scrolling if you want clean aesthetic captions for your videos</textarea>
-      </div>
-
-      <div class="split-settings">
-        <div class="field-group compact">
-          <label for="splitMode">Words per clip</label>
-          <select id="splitMode">
-            <option value="1" selected>1 word per clip</option>
-            <option value="2">2 words per clip</option>
-            <option value="3">3 words per clip</option>
-            <option value="4">4 words per clip</option>
-            <option value="lines">1 line per clip</option>
-          </select>
+      <div class="right-scroll">
+        <div class="field-group">
+          <label for="captionInput">Paste full caption text</label>
+          <textarea id="captionInput" rows="3" placeholder="Paste your entire caption here...">Stop scrolling if you want clean aesthetic captions for your videos</textarea>
         </div>
 
-        <div class="field-group compact">
-          <label for="textCase">Casing</label>
-          <select id="textCase">
-            <option value="as-is" selected>As typed</option>
-            <option value="lower">lowercase</option>
-            <option value="upper">UPPERCASE</option>
-          </select>
-        </div>
-      </div>
-
-      <!-- Per-word color picker section -->
-      <div class="word-styler-box">
-        <div class="word-styler-header">
-          <span><strong>Word Colors</strong> (click any word)</span>
-          <div class="quick-color-actions">
-            <button type="button" id="allWhiteBtn" class="btn btn-xs btn-ghost">All White</button>
-            <button type="button" id="altPinkBtn" class="btn btn-xs btn-ghost">Alternate Pink</button>
-          </div>
-        </div>
-
-        <div class="palette-bar">
-          <label class="palette-mode">
-            <input type="radio" name="paintMode" value="toggle" checked />
-            <span>Toggle White / Pink</span>
-          </label>
-          <label class="palette-mode">
-            <input type="radio" name="paintMode" value="brush" />
-            <span>Paint:</span>
-          </label>
-          <div class="swatches" id="colorSwatches">
-            <button type="button" class="swatch active" data-color="#FFFFFF" style="background:#FFFFFF" title="White"></button>
-            <button type="button" class="swatch" data-color="#F47AD4" style="background:#F47AD4" title="Signature Pink"></button>
-            <button type="button" class="swatch" data-color="#FF9EE5" style="background:#FF9EE5" title="Soft Pink"></button>
-            <button type="button" class="swatch" data-color="#FFE066" style="background:#FFE066" title="Warm Yellow"></button>
-            <button type="button" class="swatch" data-color="#7EE8FA" style="background:#7EE8FA" title="Ice Blue"></button>
-          </div>
-          <input type="color" id="customColorPicker" value="#F47AD4" title="Pick custom accent color" />
-        </div>
-
-        <div id="wordChips" class="word-chips"></div>
-      </div>
-
-      <!-- Typography Controls -->
-      <div class="style-controls">
-        <h3>Typography &amp; Placement</h3>
-
-        <div class="style-grid">
+        <div class="split-settings">
           <div class="field-group compact">
-            <label for="fontFamily">Font Style</label>
-            <select id="fontFamily">
-              <option value="Libre Baskerville" selected>Libre Baskerville (Classic Serif)</option>
-              <option value="Playfair Display">Playfair Display (Editorial)</option>
-              <option value="DM Serif Display">DM Serif Display (Bold Serif)</option>
-              <option value="Cormorant Garamond">Cormorant Garamond (Delicate)</option>
-              <option value="Georgia">Georgia (System Serif)</option>
-              <option value="Inter">Inter (Clean Sans)</option>
+            <label for="splitMode">Words per clip</label>
+            <select id="splitMode">
+              <option value="1" selected>1 word per clip</option>
+              <option value="2">2 words per clip</option>
+              <option value="3">3 words per clip</option>
+              <option value="4">4 words per clip</option>
+              <option value="lines">1 line per clip</option>
             </select>
           </div>
 
           <div class="field-group compact">
-            <label for="fontWeight">Weight / Style</label>
-            <select id="fontWeight">
-              <option value="400" selected>Regular</option>
-              <option value="700">Bold</option>
-              <option value="italic 400">Italic</option>
-              <option value="italic 700">Bold Italic</option>
+            <label for="textCase">Casing</label>
+            <select id="textCase">
+              <option value="as-is" selected>As typed</option>
+              <option value="lower">lowercase</option>
+              <option value="upper">UPPERCASE</option>
             </select>
           </div>
         </div>
 
-        <div class="slider-row">
-          <label for="fontSize">Font Size <span id="fontSizeVal">128px</span></label>
-          <input type="range" id="fontSize" min="48" max="240" step="2" value="128" />
+        <!-- Per-word color picker -->
+        <div class="word-styler-box">
+          <div class="word-styler-header">
+            <span><strong>Word Colors</strong> (click any word)</span>
+            <div class="quick-color-actions">
+              <button type="button" id="allWhiteBtn" class="btn btn-xs btn-ghost">All White</button>
+              <button type="button" id="altPinkBtn" class="btn btn-xs btn-ghost">Alternate Pink</button>
+            </div>
+          </div>
+
+          <div class="palette-bar">
+            <label class="palette-mode">
+              <input type="radio" name="paintMode" value="toggle" checked />
+              <span>Toggle White / Pink</span>
+            </label>
+            <label class="palette-mode">
+              <input type="radio" name="paintMode" value="brush" />
+              <span>Paint:</span>
+            </label>
+            <div class="swatches" id="colorSwatches">
+              <button type="button" class="swatch active" data-color="#FFFFFF" style="background:#FFFFFF" title="White"></button>
+              <button type="button" class="swatch" data-color="#F47AD4" style="background:#F47AD4" title="Signature Pink"></button>
+              <button type="button" class="swatch" data-color="#FF9EE5" style="background:#FF9EE5" title="Soft Pink"></button>
+              <button type="button" class="swatch" data-color="#FFE066" style="background:#FFE066" title="Warm Yellow"></button>
+              <button type="button" class="swatch" data-color="#7EE8FA" style="background:#7EE8FA" title="Ice Blue"></button>
+            </div>
+            <input type="color" id="customColorPicker" value="#F47AD4" title="Pick custom accent color" />
+          </div>
+
+          <div id="wordChips" class="word-chips"></div>
         </div>
 
-        <div class="slider-row">
-          <label for="posY">Vertical Position <span id="posYVal">50%</span></label>
-          <input type="range" id="posY" min="15" max="85" step="1" value="50" />
-        </div>
+        <!-- Collapsible Typography Section -->
+        <details class="accordion-card" open>
+          <summary>Typography &amp; Placement</summary>
+          <div class="accordion-body">
+            <div class="style-grid">
+              <div class="field-group compact">
+                <label for="fontFamily">Font Style</label>
+                <select id="fontFamily">
+                  <option value="Libre Baskerville" selected>Libre Baskerville</option>
+                  <option value="Playfair Display">Playfair Display</option>
+                  <option value="DM Serif Display">DM Serif Display</option>
+                  <option value="Cormorant Garamond">Cormorant Garamond</option>
+                  <option value="Georgia">Georgia</option>
+                  <option value="Inter">Inter (Sans)</option>
+                </select>
+              </div>
 
-        <div class="slider-row">
-          <label for="shadowStrength">Drop Shadow <span id="shadowStrengthVal">35%</span></label>
-          <input type="range" id="shadowStrength" min="0" max="100" step="5" value="35" />
-        </div>
+              <div class="field-group compact">
+                <label for="fontWeight">Weight / Style</label>
+                <select id="fontWeight">
+                  <option value="400" selected>Regular</option>
+                  <option value="700">Bold</option>
+                  <option value="italic 400">Italic</option>
+                  <option value="italic 700">Bold Italic</option>
+                </select>
+              </div>
+            </div>
 
-        <div class="slider-row">
-          <label for="letterSpacing">Letter Spacing <span id="letterSpacingVal">-1px</span></label>
-          <input type="range" id="letterSpacing" min="-8" max="16" step="1" value="-1" />
-        </div>
+            <div class="slider-row">
+              <label for="fontSize">Font Size <span id="fontSizeVal">128px</span></label>
+              <input type="range" id="fontSize" min="48" max="240" step="2" value="128" />
+            </div>
 
-        <div class="card-row small-row">
-          <label class="toggle-label">
-            <input type="checkbox" id="popAnimToggle" />
-            <span>Subtle pop-in on clip switch</span>
-          </label>
-          <label class="toggle-label">
-            <input type="checkbox" id="dimBgToggle" />
-            <span>Soft background dim</span>
-          </label>
-        </div>
+            <div class="slider-row">
+              <label for="posY">Vertical Position <span id="posYVal">50%</span></label>
+              <input type="range" id="posY" min="15" max="85" step="1" value="50" />
+            </div>
+
+            <div class="slider-row">
+              <label for="shadowStrength">Drop Shadow <span id="shadowStrengthVal">35%</span></label>
+              <input type="range" id="shadowStrength" min="0" max="100" step="5" value="35" />
+            </div>
+
+            <div class="slider-row">
+              <label for="letterSpacing">Letter Spacing <span id="letterSpacingVal">-1px</span></label>
+              <input type="range" id="letterSpacing" min="-8" max="16" step="1" value="-1" />
+            </div>
+
+            <div class="card-row small-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="popAnimToggle" />
+                <span>Subtle pop-in</span>
+              </label>
+              <label class="toggle-label">
+                <input type="checkbox" id="dimBgToggle" />
+                <span>Soft dim</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <!-- Collapsible Hypno Overlays Section -->
+        <details class="accordion-card" open>
+          <summary>Hypno Overlays</summary>
+          <div class="accordion-body">
+            <div class="style-grid">
+              <div class="field-group compact">
+                <label for="overlayType">Pattern</label>
+                <select id="overlayType">
+                  <option value="none" selected>None</option>
+                  <option value="spiral">Hypno Spiral</option>
+                  <option value="rings">Concentric Pulse Rings</option>
+                  <option value="vortex">Vortex Tunnel</option>
+                  <option value="mandala">Sacred Mandala</option>
+                  <option value="aura">Soft Dreamy Aura</option>
+                </select>
+              </div>
+
+              <div class="field-group compact">
+                <label for="overlayBlend">Blend Mode</label>
+                <select id="overlayBlend">
+                  <option value="screen" selected>Screen (Glow)</option>
+                  <option value="overlay">Overlay</option>
+                  <option value="soft-light">Soft Light</option>
+                  <option value="lighten">Lighten</option>
+                  <option value="source-over">Normal</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="slider-row">
+              <label for="overlayOpacity">Opacity <span id="overlayOpacityVal">32%</span></label>
+              <input type="range" id="overlayOpacity" min="0" max="100" step="2" value="32" />
+            </div>
+
+            <div class="slider-row">
+              <label for="overlaySpeed">Motion Speed <span id="overlaySpeedVal">1.0x</span></label>
+              <input type="range" id="overlaySpeed" min="0.2" max="3.0" step="0.1" value="1.0" />
+            </div>
+
+            <div class="slider-row">
+              <label for="overlayDensity">Arms / Density <span id="overlayDensityVal">6</span></label>
+              <input type="range" id="overlayDensity" min="2" max="12" step="1" value="6" />
+            </div>
+
+            <div class="card-row small-row">
+              <label class="color-inline-label">
+                <span>Tint Color</span>
+                <input type="color" id="overlayColor" value="#F47AD4" />
+              </label>
+              <label class="toggle-label">
+                <input type="checkbox" id="overlayReverse" />
+                <span>Reverse spin</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <!-- Collapsible Meditative Ambient Music Section -->
+        <details class="accordion-card" open>
+          <summary>Meditative Ambient Music</summary>
+          <div class="accordion-body">
+            <div class="field-group compact">
+              <label for="musicPreset">Soundscape</label>
+              <select id="musicPreset">
+                <option value="none" selected>None (Silent)</option>
+                <option value="pad432">Warm 432Hz Pad (Synth)</option>
+                <option value="theta">Deep Theta 6Hz Drone</option>
+                <option value="bowls">Crystal Singing Bowls</option>
+                <option value="rain">Pink Rain &amp; Soft Drone</option>
+                <option value="custom">Custom Audio File…</option>
+              </select>
+            </div>
+
+            <div class="slider-row">
+              <label for="musicVolume">Music Volume <span id="musicVolumeVal">45%</span></label>
+              <input type="range" id="musicVolume" min="5" max="100" step="1" value="45" />
+            </div>
+
+            <div class="card-row small-row">
+              <label class="toggle-label">
+                <input type="checkbox" id="musicFadeToggle" checked />
+                <span>Smooth fade in / out</span>
+              </label>
+              <button type="button" id="auditionMusicBtn" class="btn btn-xs btn-secondary">Test Audio</button>
+            </div>
+
+            <div class="custom-audio-row">
+              <input type="file" id="customAudioInput" accept="audio/*" hidden />
+              <button type="button" id="customAudioBtn" class="btn btn-xs btn-ghost">Upload MP3 / WAV</button>
+              <span id="customAudioLabel" class="hint audio-file-label">No custom file loaded</span>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
   </main>
