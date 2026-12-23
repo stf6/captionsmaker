@@ -1,13 +1,11 @@
-// Hardware-Decoder-Safe Video Pool (Fixed Reusable Slots for 60+ Clips on Android & Desktop)
-// Critical fixes:
-// 1. Atomic URL switching: NEVER call `removeAttribute('src'); load();` before binding the next URL,
-//    because empty `load()` queues an async MEDIA_ERR_SRC_NOT_SUPPORTED event in Chromium that
-//    kills the NEXT clip's load/playback/export.
-// 2. Per-element monotonic `_loadSeq` ignores any stale events from previous sources.
-// 3. Never rejects on `videoWidth === 0` at the first `loadeddata` event — waits for dimensions
-//    to propagate via `loadedmetadata`/`canplay`/`resize` before declaring a codec unsupported.
-// 4. Mounts decoders behind opaque #previewCanvas at opacity: 1 so Android Chrome never culls
-//    hardware video texture uploads to canvas.
+// Hardware-Decoder-Safe Video Pool (v6 — Built for 60+ Clips on Android & Desktop)
+// Root-cause fix for random MEDIA_ERR_SRC_NOT_SUPPORTED failures on valid MP4 clips:
+// - NEVER call `removeAttribute('src'); load();` on a <video> element that will be reused!
+//   Chromium queues an asynchronous MEDIA_ERR_SRC_NOT_SUPPORTED event from an empty load(),
+//   which can fire AFTER the next clip's src is set and randomly kill valid clips.
+// - To switch clips on a live element, overwrite `src = nextUrl; load();` directly.
+// - To release a hardware decoder, call `discardManagedVideo(v)` which permanently removes
+//   and discards that element so its async cleanup events can never affect anything else.
 
 let poolHost = null;
 
@@ -81,6 +79,7 @@ export function createManagedVideo() {
   v.setAttribute('webkit-playsinline', '');
   v.preload = 'auto';
   v._loadSeq = 0;
+  v._discarded = false;
   Object.assign(v.style, {
     width: '64px',
     height: '64px',
@@ -93,10 +92,10 @@ export function createManagedVideo() {
   return v;
 }
 
-// Safely releases a decoder when idle (e.g. before export or after Clear All).
-// Bumps `_loadSeq` so any async MEDIA_ERR_SRC_NOT_SUPPORTED from empty `load()` is completely ignored.
-export function releaseVideo(videoEl) {
-  if (!videoEl) return;
+// Permanently releases and discards a <video> element — NEVER reuse a discarded element!
+export function destroyManagedVideo(videoEl) {
+  if (!videoEl || videoEl._discarded) return;
+  videoEl._discarded = true;
   videoEl._loadSeq = (videoEl._loadSeq || 0) + 1;
   videoEl.dataset.clipUrl = '';
   try {
@@ -108,23 +107,19 @@ export function releaseVideo(videoEl) {
   } catch {
     // ignore cleanup errors
   }
-}
-
-export function destroyManagedVideo(videoEl) {
-  if (!videoEl) return;
-  releaseVideo(videoEl);
   if (videoEl.parentNode) {
     videoEl.parentNode.removeChild(videoEl);
   }
 }
 
 export function waitForVideoData(videoEl, expectedSeq, expectedUrl, timeoutMs = 10000) {
-  if (!videoEl) return Promise.reject(new Error('Missing video element'));
+  if (!videoEl || videoEl._discarded) return Promise.reject(new Error('Video element discarded'));
   if (videoEl._loadSeq !== expectedSeq) return Promise.reject(new Error('Superseded'));
 
   if (
     !videoEl.error &&
     videoEl.dataset.clipUrl === expectedUrl &&
+    videoEl.getAttribute('src') === expectedUrl &&
     videoEl.readyState >= 2 &&
     videoEl.videoWidth > 0 &&
     videoEl.videoHeight > 0
@@ -163,7 +158,7 @@ export function waitForVideoData(videoEl, expectedSeq, expectedUrl, timeoutMs = 
 
     const checkReady = () => {
       if (settled) return;
-      if (videoEl._loadSeq !== expectedSeq) {
+      if (videoEl._discarded || videoEl._loadSeq !== expectedSeq) {
         fail('Superseded');
         return;
       }
@@ -171,12 +166,10 @@ export function waitForVideoData(videoEl, expectedSeq, expectedUrl, timeoutMs = 
         succeed();
         return;
       }
-      // If browser says canplay/canplaythrough but videoWidth is still 0, give a 700ms grace
-      // period for dimensions to arrive before concluding the video codec is unsupported.
       if (videoEl.readyState >= 3 && videoEl.videoWidth === 0 && !zeroDimGraceTimer) {
         zeroDimGraceTimer = setTimeout(() => {
           if (settled) return;
-          if (videoEl._loadSeq !== expectedSeq) {
+          if (videoEl._discarded || videoEl._loadSeq !== expectedSeq) {
             fail('Superseded');
           } else if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
             succeed();
@@ -189,8 +182,12 @@ export function waitForVideoData(videoEl, expectedSeq, expectedUrl, timeoutMs = 
 
     const onError = () => {
       if (settled) return;
-      // Ignore stale error events from an earlier releaseVideo() / load() call!
-      if (videoEl._loadSeq !== expectedSeq || videoEl.getAttribute('src') !== expectedUrl) {
+      if (
+        videoEl._discarded ||
+        videoEl._loadSeq !== expectedSeq ||
+        videoEl.getAttribute('src') !== expectedUrl ||
+        !videoEl.error
+      ) {
         return;
       }
       fail(describeMediaError(videoEl));
@@ -198,7 +195,7 @@ export function waitForVideoData(videoEl, expectedSeq, expectedUrl, timeoutMs = 
 
     const timer = setTimeout(() => {
       if (settled) return;
-      if (videoEl._loadSeq !== expectedSeq) {
+      if (videoEl._discarded || videoEl._loadSeq !== expectedSeq) {
         fail('Superseded');
         return;
       }
@@ -218,14 +215,13 @@ export function waitForVideoData(videoEl, expectedSeq, expectedUrl, timeoutMs = 
     videoEl.addEventListener('resize', checkReady);
     videoEl.addEventListener('error', onError);
 
-    // Check immediately in case readyState advanced synchronously
     checkReady();
   });
 }
 
-// Atomically binds a new URL without triggering an intermediate empty-src error event.
+// Atomically switches URL on an active <video> without any empty-src load().
 export async function loadUrlIntoVideo(videoEl, url, timeoutMs = 10000) {
-  if (!videoEl || !url) throw new Error('Invalid video URL');
+  if (!videoEl || videoEl._discarded || !url) throw new Error('Invalid video target');
 
   if (
     !videoEl.error &&
@@ -254,9 +250,8 @@ export async function loadUrlIntoVideo(videoEl, url, timeoutMs = 10000) {
   await waitForVideoData(videoEl, mySeq, url, timeoutMs);
 }
 
-// Wake up mobile hardware decoder surface safely (only for single-owner probe/export videos)
 export async function primeVideoDecoder(videoEl) {
-  if (!videoEl || videoEl.error || videoEl.readyState < 2) return;
+  if (!videoEl || videoEl._discarded || videoEl.error || videoEl.readyState < 2) return;
   const wasMuted = videoEl.muted;
   videoEl.muted = true;
   try {
@@ -284,7 +279,7 @@ export async function primeVideoDecoder(videoEl) {
     }
     await waitOneFrame;
   } catch {
-    // ignore autoplay restriction
+    // ignore
   } finally {
     try {
       videoEl.pause();
@@ -301,7 +296,7 @@ export function seekVideoElement(
   { forceWait = false, waitFrame = true, timeoutMs = 2800, postSeekWaitMs = 200 } = {}
 ) {
   return new Promise((resolve) => {
-    if (!videoEl || videoEl.error || !Number.isFinite(videoEl.duration)) {
+    if (!videoEl || videoEl._discarded || videoEl.error || !Number.isFinite(videoEl.duration)) {
       resolve(false);
       return;
     }
@@ -350,7 +345,7 @@ export function seekVideoElement(
     let frameReady = !waitFrame;
 
     const tryFinish = () => {
-      if (videoEl._loadSeq !== expectedSeq) {
+      if (videoEl._discarded || videoEl._loadSeq !== expectedSeq) {
         finish(false);
         return;
       }
@@ -360,7 +355,7 @@ export function seekVideoElement(
     };
 
     const onSeeked = () => {
-      if (videoEl._loadSeq !== expectedSeq) {
+      if (videoEl._discarded || videoEl._loadSeq !== expectedSeq) {
         finish(false);
         return;
       }
@@ -369,13 +364,13 @@ export function seekVideoElement(
         finish(true);
       } else {
         postSeekTimer = setTimeout(() => {
-          requestAnimationFrame(() => finish(videoEl._loadSeq === expectedSeq));
+          requestAnimationFrame(() => finish(!videoEl._discarded && videoEl._loadSeq === expectedSeq));
         }, postSeekWaitMs);
       }
     };
 
     const onFail = () => {
-      if (videoEl._loadSeq !== expectedSeq) {
+      if (videoEl._discarded || videoEl._loadSeq !== expectedSeq) {
         finish(false);
         return;
       }
@@ -414,7 +409,7 @@ let sampleCanvas = null;
 let sampleCtx = null;
 
 export function isVideoFrameBlank(videoEl) {
-  if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
+  if (!videoEl || videoEl._discarded || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
     return true;
   }
   try {
@@ -475,11 +470,12 @@ function captureThumbFromVideo(videoEl) {
   };
 }
 
-// Single REUSABLE probe decoder — switches URLs atomically with zero empty-load error storms
+// Single batch probe decoder — reuses 1 element across the batch via atomic src overwrite,
+// and DISCARDS (never reuses) if reset or when the batch finishes.
 let probeVideo = null;
 
 function getProbeVideo() {
-  if (!probeVideo || !document.body.contains(probeVideo)) {
+  if (!probeVideo || probeVideo._discarded || !document.body.contains(probeVideo)) {
     probeVideo = createManagedVideo();
   }
   return probeVideo;
@@ -487,12 +483,12 @@ function getProbeVideo() {
 
 export function releaseProbeVideo() {
   if (probeVideo) {
-    releaseVideo(probeVideo);
+    destroyManagedVideo(probeVideo);
+    probeVideo = null;
   }
 }
 
-export async function probeVideoClip(url) {
-  const v = getProbeVideo();
+async function runProbeOn(v, url) {
   await loadUrlIntoVideo(v, url, 10000);
   const duration = Math.max(0.2, Number.isFinite(v.duration) ? v.duration : 1.0);
   const width = v.videoWidth || 0;
@@ -525,9 +521,6 @@ export async function probeVideoClip(url) {
     }
   }
 
-  // Note: we intentionally DO NOT call releaseVideo(v) between clips in a batch!
-  // Keeping the single element and overwriting its src atomically avoids Chromium's
-  // async MEDIA_ERR_SRC_NOT_SUPPORTED bug. Call releaseProbeVideo() once the batch finishes.
   return {
     duration,
     width,
@@ -539,13 +532,24 @@ export async function probeVideoClip(url) {
   };
 }
 
+export async function probeVideoClip(url) {
+  try {
+    return await runProbeOn(getProbeVideo(), url);
+  } catch (err1) {
+    // Discard the potentially wedged probe decoder and retry once on a fresh element
+    releaseProbeVideo();
+    await sleep(160);
+    return await runProbeOn(getProbeVideo(), url);
+  }
+}
+
 // ---------- Fixed 2-Slot Ping-Pong Preview Pool with Strict Cancellation Tokens ----------
 const previewSlots = [null, null];
 const slotTokens = [0, 0];
 let activeSlotIndex = 0;
 
 function ensureSlot(index) {
-  if (!previewSlots[index] || !document.body.contains(previewSlots[index])) {
+  if (!previewSlots[index] || previewSlots[index]._discarded || !document.body.contains(previewSlots[index])) {
     previewSlots[index] = createManagedVideo();
   }
   return previewSlots[index];
@@ -580,6 +584,15 @@ export function isSlotTokenCurrent(index, token) {
   return slotTokens[index] === token;
 }
 
+export function resetPreviewSlot(index) {
+  cancelSlotJobs(index);
+  if (previewSlots[index]) {
+    destroyManagedVideo(previewSlots[index]);
+    previewSlots[index] = null;
+  }
+  return ensureSlot(index);
+}
+
 export function swapPreviewSlots() {
   const prevIdx = activeSlotIndex;
   cancelSlotJobs(prevIdx);
@@ -604,9 +617,15 @@ export function pauseAllPreviewVideos() {
   });
 }
 
+// Permanently discards both preview slots & probe decoder so zero stale error events can linger
 export function releaseAllPreviewVideos() {
   cancelSlotJobs(0);
   cancelSlotJobs(1);
-  previewSlots.forEach((v) => releaseVideo(v));
+  for (let i = 0; i < previewSlots.length; i++) {
+    if (previewSlots[i]) {
+      destroyManagedVideo(previewSlots[i]);
+      previewSlots[i] = null;
+    }
+  }
   releaseProbeVideo();
 }
