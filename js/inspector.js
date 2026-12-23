@@ -1,6 +1,5 @@
 // Lightweight pure-JS video codec inspector (reads only small head/tail byte slices)
-// Identifies H.264 (avc1), HEVC/H.265 (hvc1/hev1), AV1 (av01), VP9 (vp09), VP8 (vp08), MPEG-4 (mp4v)
-// without loading the whole file into memory.
+// Also surfaces File read errors (such as Android Photo Picker NotReadableError) instead of swallowing them.
 
 function findAsciiTag(bytes, tags) {
   const len = bytes.length;
@@ -48,15 +47,14 @@ export async function inspectVideoFile(file) {
     codecId: '',
     browserSupport: 'unknown',
     isHdrLike: false,
+    readError: '',
   };
 
   try {
-    // Check first 512KB (faststart MP4 / WebM) and last 512KB (non-faststart MP4 with moov at end)
     const sliceSize = 512 * 1024;
     const head = await readSlice(file, 0, Math.min(file.size, sliceSize));
     let match = findAsciiTag(head, CODEC_SIGNATURES);
 
-    // Check for HDR markers (colr/nclx/dvcC/dvvC)
     const hdrTags = [
       { id: 'dvcC', codes: [0x64, 0x76, 0x63, 0x43] },
       { id: 'dvvC', codes: [0x64, 0x76, 0x76, 0x43] },
@@ -80,8 +78,8 @@ export async function inspectVideoFile(file) {
       const canPlay = testVid.canPlayType(match.mime);
       result.browserSupport = canPlay || 'no';
     }
-  } catch {
-    // non-fatal diagnostic helper
+  } catch (err) {
+    result.readError = `${err?.name || 'Error'}: ${err?.message || 'Could not read file bytes'}`;
   }
 
   return result;
