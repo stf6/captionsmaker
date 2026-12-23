@@ -1,12 +1,13 @@
 // Hardware-Decoder-Safe Video Pool (Fixed Reusable Slots for 60+ Clips on Android & Desktop)
-// Fixes:
-// 1. Mounts hidden <video> elements INSIDE .stage-wrap behind the opaque #previewCanvas at
-//    opacity: 1 and 64x64px so Android Chrome's compositor NEVER culls hardware texture uploads.
-// 2. Reuses fixed <video> elements (1 for import, 2 for preview, 1 for export) instead of
-//    creating 15–60 elements per session, avoiding Android MediaCodec native binder exhaustion.
-// 3. Per-slot cancellation tokens prevent standby pre-cue from ever pausing or overwriting
-//    an active playing slot.
-// 4. Waits properly for requestVideoFrameCallback on clip cuts so frames aren't drawn black/stale.
+// Critical fixes:
+// 1. Atomic URL switching: NEVER call `removeAttribute('src'); load();` before binding the next URL,
+//    because empty `load()` queues an async MEDIA_ERR_SRC_NOT_SUPPORTED event in Chromium that
+//    kills the NEXT clip's load/playback/export.
+// 2. Per-element monotonic `_loadSeq` ignores any stale events from previous sources.
+// 3. Never rejects on `videoWidth === 0` at the first `loadeddata` event — waits for dimensions
+//    to propagate via `loadedmetadata`/`canplay`/`resize` before declaring a codec unsupported.
+// 4. Mounts decoders behind opaque #previewCanvas at opacity: 1 so Android Chrome never culls
+//    hardware video texture uploads to canvas.
 
 let poolHost = null;
 
@@ -37,8 +38,6 @@ function ensurePoolHost() {
   poolHost.id = 'videoPoolHost';
   poolHost.setAttribute('aria-hidden', 'true');
 
-  // Mount behind #previewCanvas inside .stage-wrap with full opacity: 1 so mobile GPU compositors
-  // treat every <video> as visible and always upload decoded frames for canvas.drawImage().
   const stageWrap = document.querySelector('.stage-wrap');
   if (stageWrap) {
     Object.assign(poolHost.style, {
@@ -81,6 +80,7 @@ export function createManagedVideo() {
   v.setAttribute('playsinline', '');
   v.setAttribute('webkit-playsinline', '');
   v.preload = 'auto';
+  v._loadSeq = 0;
   Object.assign(v.style, {
     width: '64px',
     height: '64px',
@@ -93,8 +93,12 @@ export function createManagedVideo() {
   return v;
 }
 
+// Safely releases a decoder when idle (e.g. before export or after Clear All).
+// Bumps `_loadSeq` so any async MEDIA_ERR_SRC_NOT_SUPPORTED from empty `load()` is completely ignored.
 export function releaseVideo(videoEl) {
   if (!videoEl) return;
+  videoEl._loadSeq = (videoEl._loadSeq || 0) + 1;
+  videoEl.dataset.clipUrl = '';
   try {
     videoEl.pause();
     videoEl.muted = true;
@@ -104,7 +108,6 @@ export function releaseVideo(videoEl) {
   } catch {
     // ignore cleanup errors
   }
-  videoEl.dataset.clipUrl = '';
 }
 
 export function destroyManagedVideo(videoEl) {
@@ -115,80 +118,145 @@ export function destroyManagedVideo(videoEl) {
   }
 }
 
-export function waitForVideoData(videoEl, timeoutMs = 10000) {
+export function waitForVideoData(videoEl, expectedSeq, expectedUrl, timeoutMs = 10000) {
   if (!videoEl) return Promise.reject(new Error('Missing video element'));
-  if (videoEl.error) return Promise.reject(new Error(describeMediaError(videoEl)));
-  if (videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+  if (videoEl._loadSeq !== expectedSeq) return Promise.reject(new Error('Superseded'));
+
+  if (
+    !videoEl.error &&
+    videoEl.dataset.clipUrl === expectedUrl &&
+    videoEl.readyState >= 2 &&
+    videoEl.videoWidth > 0 &&
+    videoEl.videoHeight > 0
+  ) {
     return Promise.resolve();
   }
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let zeroDimGraceTimer = null;
+
     const cleanup = () => {
-      videoEl.removeEventListener('loadeddata', onReady);
-      videoEl.removeEventListener('canplay', onReady);
-      videoEl.removeEventListener('canplaythrough', onReady);
-      videoEl.removeEventListener('loadedmetadata', onMeta);
+      videoEl.removeEventListener('loadedmetadata', checkReady);
+      videoEl.removeEventListener('loadeddata', checkReady);
+      videoEl.removeEventListener('canplay', checkReady);
+      videoEl.removeEventListener('canplaythrough', checkReady);
+      videoEl.removeEventListener('resize', checkReady);
       videoEl.removeEventListener('error', onError);
       clearTimeout(timer);
+      clearTimeout(zeroDimGraceTimer);
     };
 
-    const onMeta = () => {
+    const succeed = () => {
       if (settled) return;
-      if (videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-        settled = true;
-        cleanup();
-        resolve();
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const fail = (msg) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(msg));
+    };
+
+    const checkReady = () => {
+      if (settled) return;
+      if (videoEl._loadSeq !== expectedSeq) {
+        fail('Superseded');
+        return;
       }
-    };
-
-    const onReady = () => {
-      if (settled) return;
-      if (videoEl.readyState >= 2) {
-        if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-          settled = true;
-          cleanup();
-          resolve();
-        } else {
-          // Audio decoded but video track has 0x0 dimensions (unsupported video codec like HEVC/10-bit)
-          settled = true;
-          cleanup();
-          reject(new Error('No decodable video track (0×0 — likely unsupported codec like HEVC/HDR)'));
-        }
+      if (videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        succeed();
+        return;
+      }
+      // If browser says canplay/canplaythrough but videoWidth is still 0, give a 700ms grace
+      // period for dimensions to arrive before concluding the video codec is unsupported.
+      if (videoEl.readyState >= 3 && videoEl.videoWidth === 0 && !zeroDimGraceTimer) {
+        zeroDimGraceTimer = setTimeout(() => {
+          if (settled) return;
+          if (videoEl._loadSeq !== expectedSeq) {
+            fail('Superseded');
+          } else if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+            succeed();
+          } else {
+            fail('No decodable video track (0×0 — likely HEVC/H.265 or unsupported codec)');
+          }
+        }, 700);
       }
     };
 
     const onError = () => {
       if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error(describeMediaError(videoEl)));
+      // Ignore stale error events from an earlier releaseVideo() / load() call!
+      if (videoEl._loadSeq !== expectedSeq || videoEl.getAttribute('src') !== expectedUrl) {
+        return;
+      }
+      fail(describeMediaError(videoEl));
     };
 
     const timer = setTimeout(() => {
       if (settled) return;
-      settled = true;
-      cleanup();
-      if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
-        resolve();
+      if (videoEl._loadSeq !== expectedSeq) {
+        fail('Superseded');
+        return;
+      }
+      if (videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        succeed();
       } else if (videoEl.readyState >= 1 && videoEl.videoWidth === 0) {
-        reject(new Error('Unsupported video codec (audio only / 0×0 video)'));
+        fail('Unsupported video codec (audio only / 0×0 video)');
       } else {
-        reject(new Error('Timed out waiting for video frame data'));
+        fail(`Timed out (${Math.round(timeoutMs / 1000)}s) waiting for video frames`);
       }
     }, timeoutMs);
 
-    videoEl.addEventListener('loadedmetadata', onMeta);
-    videoEl.addEventListener('loadeddata', onReady);
-    videoEl.addEventListener('canplay', onReady);
-    videoEl.addEventListener('canplaythrough', onReady);
-    videoEl.addEventListener('error', onError, { once: true });
+    videoEl.addEventListener('loadedmetadata', checkReady);
+    videoEl.addEventListener('loadeddata', checkReady);
+    videoEl.addEventListener('canplay', checkReady);
+    videoEl.addEventListener('canplaythrough', checkReady);
+    videoEl.addEventListener('resize', checkReady);
+    videoEl.addEventListener('error', onError);
+
+    // Check immediately in case readyState advanced synchronously
+    checkReady();
   });
 }
 
-// Wake up mobile hardware decoder surface safely (only call on single-owner videos, never standby slots)
+// Atomically binds a new URL without triggering an intermediate empty-src error event.
+export async function loadUrlIntoVideo(videoEl, url, timeoutMs = 10000) {
+  if (!videoEl || !url) throw new Error('Invalid video URL');
+
+  if (
+    !videoEl.error &&
+    videoEl.dataset.clipUrl === url &&
+    videoEl.getAttribute('src') === url &&
+    videoEl.readyState >= 2 &&
+    videoEl.videoWidth > 0 &&
+    videoEl.videoHeight > 0
+  ) {
+    return;
+  }
+
+  const mySeq = (videoEl._loadSeq || 0) + 1;
+  videoEl._loadSeq = mySeq;
+
+  try {
+    videoEl.pause();
+  } catch {
+    // ignore
+  }
+
+  videoEl.dataset.clipUrl = url;
+  videoEl.setAttribute('src', url);
+  videoEl.load();
+
+  await waitForVideoData(videoEl, mySeq, url, timeoutMs);
+}
+
+// Wake up mobile hardware decoder surface safely (only for single-owner probe/export videos)
 export async function primeVideoDecoder(videoEl) {
-  if (!videoEl || videoEl.error) return;
+  if (!videoEl || videoEl.error || videoEl.readyState < 2) return;
   const wasMuted = videoEl.muted;
   videoEl.muted = true;
   try {
@@ -202,13 +270,13 @@ export async function primeVideoDecoder(videoEl) {
                 resolve();
               }
             };
-            const t = setTimeout(finish, 300);
+            const t = setTimeout(finish, 320);
             videoEl.requestVideoFrameCallback(() => {
               clearTimeout(t);
               finish();
             });
           })
-        : sleep(100);
+        : sleep(110);
 
     const playPromise = videoEl.play();
     if (playPromise && typeof playPromise.then === 'function') {
@@ -216,7 +284,7 @@ export async function primeVideoDecoder(videoEl) {
     }
     await waitOneFrame;
   } catch {
-    // Autoplay blocked or not needed
+    // ignore autoplay restriction
   } finally {
     try {
       videoEl.pause();
@@ -227,39 +295,10 @@ export async function primeVideoDecoder(videoEl) {
   }
 }
 
-export async function loadUrlIntoVideo(videoEl, url, timeoutMs = 10000) {
-  if (!videoEl || !url) throw new Error('Invalid video URL');
-  if (
-    !videoEl.error &&
-    videoEl.dataset.clipUrl === url &&
-    videoEl.readyState >= 2 &&
-    videoEl.videoWidth > 0 &&
-    videoEl.videoHeight > 0
-  ) {
-    return;
-  }
-
-  // Cleanly reset previous source before binding the next URL
-  if (videoEl.dataset.clipUrl && videoEl.dataset.clipUrl !== url) {
-    releaseVideo(videoEl);
-    await sleep(30);
-  } else {
-    videoEl.pause();
-  }
-
-  videoEl.dataset.clipUrl = url;
-  videoEl.src = url;
-  videoEl.load();
-  await waitForVideoData(videoEl, timeoutMs);
-}
-
-// Frame-accurate seek waiting for BOTH 'seeked' and the presented decoded video frame.
-// postSeekWaitMs controls how long we wait for rVFC after 'seeked' (higher on hard clip cuts
-// so mobile hardware decoders never return a black/stale frame early).
 export function seekVideoElement(
   videoEl,
   targetTime,
-  { forceWait = false, waitFrame = true, timeoutMs = 2800, postSeekWaitMs = 180 } = {}
+  { forceWait = false, waitFrame = true, timeoutMs = 2800, postSeekWaitMs = 200 } = {}
 ) {
   return new Promise((resolve) => {
     if (!videoEl || videoEl.error || !Number.isFinite(videoEl.duration)) {
@@ -267,6 +306,7 @@ export function seekVideoElement(
       return;
     }
 
+    const expectedSeq = videoEl._loadSeq;
     const maxT = Math.max(0, videoEl.duration - 0.04);
     const clamped = Math.min(Math.max(0, targetTime), maxT);
 
@@ -310,25 +350,38 @@ export function seekVideoElement(
     let frameReady = !waitFrame;
 
     const tryFinish = () => {
+      if (videoEl._loadSeq !== expectedSeq) {
+        finish(false);
+        return;
+      }
       if (seekedFired && frameReady) {
         finish(true);
       }
     };
 
     const onSeeked = () => {
+      if (videoEl._loadSeq !== expectedSeq) {
+        finish(false);
+        return;
+      }
       seekedFired = true;
       if (frameReady) {
         finish(true);
       } else {
-        // Wait for rVFC to deliver the newly decoded GPU texture, but don't hang forever
-        // if two adjacent timestamps decode to the exact same source video frame.
         postSeekTimer = setTimeout(() => {
-          requestAnimationFrame(() => finish(true));
+          requestAnimationFrame(() => finish(videoEl._loadSeq === expectedSeq));
         }, postSeekWaitMs);
       }
     };
 
-    const onFail = () => finish(false);
+    const onFail = () => {
+      if (videoEl._loadSeq !== expectedSeq) {
+        finish(false);
+        return;
+      }
+      finish(false);
+    };
+
     const hardTimer = setTimeout(() => finish(false), timeoutMs);
 
     videoEl.addEventListener('seeked', onSeeked, { once: true });
@@ -357,7 +410,6 @@ export function seekVideoElement(
   });
 }
 
-// Fast 16x16 pixel probe to verify a video frame actually rendered non-black pixels to canvas
 let sampleCanvas = null;
 let sampleCtx = null;
 
@@ -382,8 +434,7 @@ export function isVideoFrameBlank(videoEl) {
       total += data[i] + data[i + 1] + data[i + 2];
     }
     if (opaque === 0) return true;
-    const avg = total / (256 * 3);
-    return avg < 1.2;
+    return total / (256 * 3) < 1.2;
   } catch {
     return false;
   }
@@ -424,7 +475,7 @@ function captureThumbFromVideo(videoEl) {
   };
 }
 
-// Single REUSABLE probe decoder — never leaks 15–60 native MediaCodec instances on Android
+// Single REUSABLE probe decoder — switches URLs atomically with zero empty-load error storms
 let probeVideo = null;
 
 function getProbeVideo() {
@@ -442,53 +493,50 @@ export function releaseProbeVideo() {
 
 export async function probeVideoClip(url) {
   const v = getProbeVideo();
-  try {
-    await loadUrlIntoVideo(v, url, 10000);
-    const duration = Math.max(0.2, Number.isFinite(v.duration) ? v.duration : 1.0);
-    const width = v.videoWidth || 0;
-    const height = v.videoHeight || 0;
+  await loadUrlIntoVideo(v, url, 10000);
+  const duration = Math.max(0.2, Number.isFinite(v.duration) ? v.duration : 1.0);
+  const width = v.videoWidth || 0;
+  const height = v.videoHeight || 0;
 
-    if (!width || !height) {
-      throw new Error('Zero video dimensions (unsupported video codec)');
-    }
+  if (!width || !height) {
+    throw new Error('Zero video dimensions (unsupported video codec)');
+  }
 
-    // Try 0.25s first, then 25% and 50% of duration if clip opens with black fade-in
-    const sampleTimes = [
-      Math.min(0.25, duration * 0.15),
-      Math.min(duration * 0.25, Math.max(1.2, duration * 0.25)),
-      duration * 0.5,
-    ];
+  const sampleTimes = [
+    Math.min(0.25, duration * 0.15),
+    Math.min(duration * 0.25, Math.max(1.2, duration * 0.25)),
+    duration * 0.5,
+  ];
 
-    let capture = { thumbUrl: '', isBlank: true };
-    for (let i = 0; i < sampleTimes.length; i++) {
-      await seekVideoElement(v, sampleTimes[i], {
-        forceWait: true,
-        waitFrame: true,
-        timeoutMs: 2500,
-        postSeekWaitMs: 320,
-      });
+  let capture = { thumbUrl: '', isBlank: true };
+  for (let i = 0; i < sampleTimes.length; i++) {
+    await seekVideoElement(v, sampleTimes[i], {
+      forceWait: true,
+      waitFrame: true,
+      timeoutMs: 2500,
+      postSeekWaitMs: 320,
+    });
+    capture = captureThumbFromVideo(v);
+    if (!capture.isBlank) break;
+    if (i === 0) {
+      await primeVideoDecoder(v);
       capture = captureThumbFromVideo(v);
       if (!capture.isBlank) break;
-      if (i === 0) {
-        await primeVideoDecoder(v);
-        capture = captureThumbFromVideo(v);
-        if (!capture.isBlank) break;
-      }
     }
-
-    return {
-      duration,
-      width,
-      height,
-      thumbUrl: capture.thumbUrl,
-      decodeWarning: capture.isBlank
-        ? 'Blank frame (may be 10-bit HDR/HEVC or dark footage)'
-        : '',
-    };
-  } finally {
-    releaseVideo(v);
-    await sleep(60);
   }
+
+  // Note: we intentionally DO NOT call releaseVideo(v) between clips in a batch!
+  // Keeping the single element and overwriting its src atomically avoids Chromium's
+  // async MEDIA_ERR_SRC_NOT_SUPPORTED bug. Call releaseProbeVideo() once the batch finishes.
+  return {
+    duration,
+    width,
+    height,
+    thumbUrl: capture.thumbUrl,
+    decodeWarning: capture.isBlank
+      ? 'Decoded black frame (may be 10-bit HDR/HEVC or dark footage)'
+      : '',
+  };
 }
 
 // ---------- Fixed 2-Slot Ping-Pong Preview Pool with Strict Cancellation Tokens ----------
