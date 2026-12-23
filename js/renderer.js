@@ -1,6 +1,6 @@
-import { state, parseCaptionSegments } from './state.js?v=8';
-import { drawHypnoOverlay } from './overlays.js?v=8';
-import { drawCenterFocusPoint, getFocusVisualHeight } from './focusPoint.js?v=8';
+import { state, parseCaptionSegments } from './state.js?v=9';
+import { drawHypnoOverlay } from './overlays.js?v=9';
+import { drawCenterFocusPoint, getFocusVisualHeight } from './focusPoint.js?v=9';
 
 export function drawDemoBackground(ctx, demoStyle, sourceTime, width, height) {
   const t = sourceTime * (demoStyle.speed || 1) + (demoStyle.phase || 0);
@@ -150,7 +150,6 @@ export function drawCaptionWords(ctx, words, width, height, localTime = 0) {
   const centerX = width / 2;
   let centerY = (style.posY / 100) * height;
 
-  // When Center Focus Point is enabled, automatically run captions cleanly BELOW the focus point!
   if (focus && focus.enabled) {
     const focusVisualH = getFocusVisualHeight(focus, width, height);
     const gapPx = Math.round((focus.captionGap ?? 52) * scaleFactor);
@@ -245,7 +244,6 @@ export function renderFrame(
   } else if (activeVideoEl && drawVideoCover(ctx, activeVideoEl, width, height)) {
     drewFreshVideo = true;
   } else if (fallbackVideoCanvas && fallbackVideoCanvas.width > 0 && fallbackVideoCanvas.height > 0) {
-    // Hold the last valid decoded video frame across brief switch ticks -> ZERO black flashes!
     ctx.drawImage(fallbackVideoCanvas, 0, 0, width, height);
   } else {
     ctx.fillStyle = '#0e0e14';
