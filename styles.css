@@ -548,6 +548,8 @@ input[type='range'] {
 }
 
 #previewCanvas {
+  position: relative;
+  z-index: 2;
   max-width: 100%;
   max-height: 62vh;
   width: auto;
